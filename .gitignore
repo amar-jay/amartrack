@@ -1,0 +1,28 @@
+# Build artifacts
+build/
+cmake-build-*/
+dist/
+*.o
+*.a
+*.so
+*.dylib
+*.exe
+
+# Dependencies
+node_modules/
+third_party/
+
+# Runtime & user sessions
+.amartrack/
+sessions/
+*.wav
+*.tracktionedit
+*.log
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+*.swp
+.env
+.env.local

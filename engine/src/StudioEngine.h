@@ -1,0 +1,205 @@
+#pragma once
+
+#include <JuceHeader.h>
+#include <json.hpp>
+#include "DiffEngine.h"
+
+#include <atomic>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace te = tracktion;
+
+namespace amartrack {
+
+using json = nlohmann::json;
+
+struct UndoSnapshot {
+    std::string editXml;
+    json meta;
+    int revision = 0;
+};
+
+struct SessionMeta {
+    std::string id;
+    std::string name = "Untitled Session";
+    int keyRoot = 2;             // D
+    std::string keyScale = "minor";
+    double playheadBeat = 0.0;
+    bool loopEnabled = true;
+    double loopStartBeat = 0.0;
+    double loopEndBeat = 16.0;
+    double minLengthBeats = 32.0;
+    struct MarkerItem {
+        std::string id;
+        std::string name;
+        double beat = 0.0;
+        std::string color = "#f59e0b";
+    };
+    std::vector<MarkerItem> markers;
+
+    json toJson() const;
+    static SessionMeta fromJson(const json& j);
+};
+
+class StudioEngine {
+public:
+    explicit StudioEngine(const juce::File& workspaceDir);
+    ~StudioEngine();
+
+    // Event callback invoked whenever session state changes (for SSE broadcast)
+    void setOnChangeCallback(std::function<void(const json&)> cb) { onChange_ = std::move(cb); }
+
+    // Session lifecycle
+    json getSessionState() const;
+    json getHistory() const { return diffEngine_.historyJson(); }
+    json newSession(const std::string& name = "Untitled Session", double tempo = 92.0,
+                    int keyRoot = 2, const std::string& keyScale = "minor");
+    json loadTemplate(const std::string& templateName);
+    json saveSessionToFile(const std::string& filePath = "");
+    json loadSessionFromFile(const std::string& filePath);
+    json listSavedSessions() const;
+
+    // Transport & global settings
+    json setTempo(double bpm, const std::string& actor = "musician");
+    json setTimeSignature(int numerator, int denominator, const std::string& actor = "musician");
+    json setKey(int keyRoot, const std::string& keyScale, const std::string& actor = "musician");
+    json setLoop(bool enabled, double startBeat, double endBeat);
+    json setPlayhead(double beat);
+    json setMasterMix(double volumeDb, double pan, const std::string& actor = "musician");
+
+    // Tracks
+    json addTrack(const std::string& name, const std::string& type,
+                  const std::string& instrumentPreset, const std::string& color,
+                  const std::string& actor = "musician");
+    json updateTrack(const std::string& trackId, const json& patch,
+                     const std::string& actor = "musician");
+    json deleteTrack(const std::string& trackId, const std::string& actor = "musician");
+
+    // Clips
+    json addMidiClip(const std::string& trackId, const std::string& name,
+                     double startBeat, double lengthBeats,
+                     const json& notes = json::array(),
+                     const std::string& actor = "musician");
+    json addAudioClip(const std::string& trackId, const std::string& name,
+                      const std::string& sourceFilePath, double startBeat,
+                      double lengthBeats = -1.0, const std::string& actor = "musician");
+    json generateAudioClip(const std::string& trackId, const std::string& style,
+                           double startBeat, int bars, const std::string& actor = "musician");
+    json updateClip(const std::string& clipId, const json& patch,
+                    const std::string& actor = "musician");
+    json splitClip(const std::string& clipId, double splitBeat,
+                   const std::string& actor = "musician");
+    json duplicateClip(const std::string& clipId, double targetStartBeat = -1.0,
+                       const std::string& actor = "musician");
+    json deleteClip(const std::string& clipId, const std::string& actor = "musician");
+
+    // MIDI Note editing & transforms
+    json addNotes(const std::string& clipId, const json& notesArray,
+                  const std::string& actor = "musician");
+    json updateNote(const std::string& clipId, const std::string& noteId,
+                    const json& patch, const std::string& actor = "musician");
+    json deleteNotes(const std::string& clipId, const std::vector<std::string>& noteIds,
+                     const std::string& actor = "musician");
+    json replaceClipNotes(const std::string& clipId, const json& notesArray,
+                          const std::string& actor = "musician");
+    json quantizeClip(const std::string& clipId, double gridBeats, double strength,
+                      const std::string& actor = "musician");
+    json humanizeClip(const std::string& clipId, double timingBeats, int velocityRange,
+                      const std::string& actor = "musician");
+    json transposeClip(const std::string& clipId, int semitones,
+                       const std::string& actor = "musician");
+
+    // Plugins & FX
+    json addPlugin(const std::string& trackId, const std::string& pluginType,
+                   const std::string& actor = "musician");
+    json updatePlugin(const std::string& trackId, const std::string& pluginId,
+                      const json& patch, const std::string& actor = "musician");
+    json removePlugin(const std::string& trackId, const std::string& pluginId,
+                      const std::string& actor = "musician");
+
+    // Arrangement Markers
+    json addMarker(const std::string& name, double beat, const std::string& color = "#f59e0b",
+                   const std::string& actor = "musician");
+    json deleteMarker(const std::string& markerId, const std::string& actor = "musician");
+
+    // Grouped Agent / Studio Transactions & Review
+    json beginTransaction(const std::string& actor, const std::string& title,
+                          const std::string& prompt = "");
+    json commitTransaction();
+    json abortTransaction();
+    json acceptTransaction(const std::string& txId);
+    json revertTransaction(const std::string& txId);
+
+    // Undo / Redo
+    json undo();
+    json redo();
+
+    // Audio Rendering (via genuine Tracktion Engine Renderer!)
+    juce::File renderCurrentMix(double startBeat = 0.0, double endBeat = -1.0,
+                                const std::vector<std::string>& onlyTrackIds = {});
+    juce::File getTransactionAudio(const std::string& txId, bool beforeVersion);
+    juce::File renderPreviewNote(const std::string& trackId, int midiPitch, int velocity = 100);
+    juce::File exportMasterWav(const std::string& fileName = "");
+    juce::File getAudioStorageDir() const { return audioDir_; }
+
+    // Utility
+    static std::vector<float> extractWaveformPeaks(const juce::File& wavFile, int numBuckets = 256);
+
+private:
+    std::string exportEditXml() const;
+    bool restoreFromSnapshot(const std::string& editXml, const json& metaJson);
+    void pushUndoPoint(const std::string& editXml, const json& metaJson, int rev);
+    void finalizeMutation(const std::string& actor, const std::string& title,
+                          const json& beforeState, const std::string& beforeXml,
+                          const json& beforeMeta, bool audioChanged = true);
+    void notifyChange();
+
+    te::AudioTrack* findTrackById(const std::string& trackId) const;
+    te::Clip* findClipById(const std::string& clipId, te::AudioTrack** outTrack = nullptr) const;
+    te::Plugin* findPluginById(te::AudioTrack& track, const std::string& pluginId) const;
+
+    std::string ensureTrackId(te::AudioTrack& track) const;
+    std::string ensureClipId(te::Clip& clip) const;
+    std::string ensureNoteId(te::MidiNote& note) const;
+    std::string ensurePluginId(te::Plugin& plugin) const;
+
+    double computeSessionLengthBeats() const;
+    json serializeTrack(te::AudioTrack& track, int index) const;
+    json serializeClip(te::Clip& clip, const std::string& trackId) const;
+    json serializePlugin(te::Plugin& plugin) const;
+
+    bool renderEditRangeToFile(const juce::File& destFile, double startBeat, double endBeat,
+                               const std::vector<std::string>& onlyTrackIds = {});
+    void writeSilentWav(const juce::File& destFile, double durationSec) const;
+
+    juce::File workspaceDir_;
+    juce::File sessionsDir_;
+    juce::File drumKitDir_;
+    juce::File audioDir_;
+    juce::File renderCacheDir_;
+
+    std::unique_ptr<te::Engine> engine_;
+    std::unique_ptr<te::Edit> edit_;
+    SessionMeta meta_;
+    juce::File currentEditFile_;
+
+    int revision_ = 1;
+    int audioRevision_ = 1;
+    int cachedMixAudioRevision_ = -1;
+    juce::File cachedMixFile_;
+
+    DiffEngine diffEngine_;
+    std::vector<UndoSnapshot> undoStack_;
+    std::vector<UndoSnapshot> redoStack_;
+
+    mutable std::atomic<int> idSeq_{1};
+    std::string genId(const std::string& prefix) const;
+
+    std::function<void(const json&)> onChange_;
+};
+
+} // namespace amartrack

@@ -1,0 +1,19 @@
+{
+  "name": "amartrack",
+  "version": "1.0.0",
+  "private": true,
+  "description": "AI-collaborative music production studio powered by Tracktion Engine",
+  "scripts": {
+    "setup:deps": "bash scripts/fetch_deps.sh",
+    "build:engine": "cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build --parallel",
+    "test:engine": "ctest --test-dir build --output-on-failure",
+    "build:server": "npm --prefix server run build",
+    "build:web": "npm --prefix web run build",
+    "build": "npm run build:engine && npm run build:server && npm run build:web",
+    "dev": "bash scripts/dev.sh",
+    "start": "npm --prefix server run start",
+    "mcp": "npm --prefix server run mcp",
+    "test:server": "npm --prefix server test",
+    "test": "npm run test:engine && npm run test:server"
+  }
+}

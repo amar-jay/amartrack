@@ -1,0 +1,64 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  * {
+    box-sizing: border-box;
+    border-color: #272e3e;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    background-color: #0c0e12;
+    color: #e8ecf4;
+  }
+}
+
+/* Custom studio scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-track {
+  background: #0f1218;
+}
+::-webkit-scrollbar-thumb {
+  background: #2b3346;
+  border-radius: 4px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #3d4863;
+}
+
+/* Precision studio fader styling */
+input[type='range'].studio-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  background: #1f2532;
+  border-radius: 999px;
+  height: 4px;
+  outline: none;
+}
+
+input[type='range'].studio-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 999px;
+  background: #f59e0b;
+  border: 2px solid #0c0e12;
+  cursor: pointer;
+  box-shadow: 0 0 8px rgba(245, 158, 11, 0.45);
+}
+
+input[type='range'].studio-slider::-webkit-slider-thumb:hover {
+  background: #fbbf24;
+  transform: scale(1.1);
+}

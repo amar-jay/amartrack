@@ -1,0 +1,2068 @@
+#include "StudioEngine.h"
+#include "DrumKitGenerator.h"
+#include "SynthPresets.h"
+
+#include <algorithm>
+#include <cmath>
+#include <random>
+#include <sstream>
+#include <unordered_set>
+
+namespace amartrack {
+
+namespace {
+
+// Custom headless-safe Tracktion UIBehaviour so Renderer::renderToFile works without GUI dialogs
+class HeadlessUIBehaviour : public te::UIBehaviour {
+public:
+    void runTaskWithProgressBar(te::ThreadPoolJobWithProgress& task) override {
+        while (task.runJob() != juce::ThreadPoolJob::jobHasFinished) {
+            // Run synchronously to completion
+        }
+    }
+};
+
+// Custom EngineBehaviour avoiding crashes when running headless without hardware audio devices
+class StudioEngineBehaviour : public te::EngineBehaviour {
+public:
+    bool autoInitialiseDeviceManager() override { return false; }
+    bool enableReadAheadForTimeStretchNodes() override { return true; }
+};
+
+class StudioPropertyStorage : public te::PropertyStorage {
+public:
+    explicit StudioPropertyStorage(const juce::File& dir)
+        : te::PropertyStorage("Amartrack"), dir_(dir) {
+        dir_.createDirectory();
+    }
+    juce::File getAppPrefsFolder() override { return dir_; }
+private:
+    juce::File dir_;
+};
+
+const juce::Identifier kAmarId("amarId");
+const juce::Identifier kAmarType("amarType");
+const juce::Identifier kAmarColor("amarColor");
+const juce::Identifier kAmarPreset("amarPreset");
+const juce::Identifier kAmarArmed("amarArmed");
+
+std::string defaultTrackColor(int index) {
+    static const char* palette[] = {
+        "#f59e0b", "#22d3ee", "#a855f7", "#10b981",
+        "#f43f5e", "#3b82f6", "#ec4899", "#84cc16"
+    };
+    return palette[index % 8];
+}
+
+double clampVal(double v, double lo, double hi) {
+    return std::max(lo, std::min(hi, v));
+}
+
+} // namespace
+
+// =============================================================================
+// SessionMeta
+// =============================================================================
+
+json SessionMeta::toJson() const {
+    json mArr = json::array();
+    for (const auto& m : markers) {
+        mArr.push_back({{"id", m.id}, {"name", m.name}, {"beat", m.beat}, {"color", m.color}});
+    }
+    return {
+        {"id", id},
+        {"name", name},
+        {"keyRoot", keyRoot},
+        {"keyScale", keyScale},
+        {"playheadBeat", playheadBeat},
+        {"loopEnabled", loopEnabled},
+        {"loopStartBeat", loopStartBeat},
+        {"loopEndBeat", loopEndBeat},
+        {"minLengthBeats", minLengthBeats},
+        {"markers", mArr}
+    };
+}
+
+SessionMeta SessionMeta::fromJson(const json& j) {
+    SessionMeta m;
+    m.id = j.value("id", "session_1");
+    m.name = j.value("name", "Untitled Session");
+    m.keyRoot = j.value("keyRoot", 2);
+    m.keyScale = j.value("keyScale", "minor");
+    m.playheadBeat = j.value("playheadBeat", 0.0);
+    m.loopEnabled = j.value("loopEnabled", true);
+    m.loopStartBeat = j.value("loopStartBeat", 0.0);
+    m.loopEndBeat = j.value("loopEndBeat", 16.0);
+    m.minLengthBeats = j.value("minLengthBeats", 32.0);
+    if (j.contains("markers") && j["markers"].is_array()) {
+        for (const auto& mj : j["markers"]) {
+            MarkerItem item;
+            item.id = mj.value("id", "");
+            item.name = mj.value("name", "Section");
+            item.beat = mj.value("beat", 0.0);
+            item.color = mj.value("color", "#f59e0b");
+            m.markers.push_back(item);
+        }
+    }
+    return m;
+}
+
+// =============================================================================
+// StudioEngine Construction / Lifecycle
+// =============================================================================
+
+StudioEngine::StudioEngine(const juce::File& workspaceDir)
+    : workspaceDir_(workspaceDir),
+      sessionsDir_(workspaceDir.getChildFile("sessions")),
+      drumKitDir_(workspaceDir.getChildFile("assets/drumkits")),
+      audioDir_(workspaceDir.getChildFile("assets/audio")),
+      renderCacheDir_(workspaceDir.getChildFile("cache/renders")) {
+    workspaceDir_.createDirectory();
+    sessionsDir_.createDirectory();
+    drumKitDir_.createDirectory();
+    audioDir_.createDirectory();
+    renderCacheDir_.createDirectory();
+
+    auto prefsDir = workspaceDir_.getChildFile("prefs");
+    engine_ = std::make_unique<te::Engine>(
+        "Amartrack",
+        std::make_unique<HeadlessUIBehaviour>(),
+        std::make_unique<StudioEngineBehaviour>());
+
+    // Pre-generate studio drum kit WAVs so first track creation is instantaneous
+    DrumKitGenerator::ensureDrumKit(drumKitDir_, "lofi");
+
+    // Start with a rich, inspiring default template so musicians can press Play right away
+    loadTemplate("lofi_sketch");
+}
+
+StudioEngine::~StudioEngine() {
+    if (edit_) {
+        edit_->getTransport().stop(false, false);
+        edit_.reset();
+    }
+    engine_.reset();
+}
+
+std::string StudioEngine::genId(const std::string& prefix) const {
+    int n = idSeq_.fetch_add(1);
+    return prefix + "_" + std::to_string(n);
+}
+
+std::string StudioEngine::ensureTrackId(te::AudioTrack& track) const {
+    if (!track.state.hasProperty(kAmarId)) {
+        track.state.setProperty(kAmarId, juce::String(genId("trk")), nullptr);
+    }
+    return track.state.getProperty(kAmarId).toString().toStdString();
+}
+
+std::string StudioEngine::ensureClipId(te::Clip& clip) const {
+    if (!clip.state.hasProperty(kAmarId)) {
+        clip.state.setProperty(kAmarId, juce::String(genId("clp")), nullptr);
+    }
+    return clip.state.getProperty(kAmarId).toString().toStdString();
+}
+
+std::string StudioEngine::ensureNoteId(te::MidiNote& note) const {
+    if (!note.state.hasProperty(kAmarId)) {
+        note.state.setProperty(kAmarId, juce::String(genId("nt")), nullptr);
+    }
+    return note.state.getProperty(kAmarId).toString().toStdString();
+}
+
+std::string StudioEngine::ensurePluginId(te::Plugin& plugin) const {
+    if (!plugin.state.hasProperty(kAmarId)) {
+        plugin.state.setProperty(kAmarId, juce::String(genId("plg")), nullptr);
+    }
+    return plugin.state.getProperty(kAmarId).toString().toStdString();
+}
+
+te::AudioTrack* StudioEngine::findTrackById(const std::string& trackId) const {
+    if (!edit_) return nullptr;
+    for (auto* track : te::getAudioTracks(*edit_)) {
+        if (ensureTrackId(*track) == trackId) return track;
+    }
+    return nullptr;
+}
+
+te::Clip* StudioEngine::findClipById(const std::string& clipId, te::AudioTrack** outTrack) const {
+    if (!edit_) return nullptr;
+    for (auto* track : te::getAudioTracks(*edit_)) {
+        for (auto* clip : track->getClips()) {
+            if (ensureClipId(*clip) == clipId) {
+                if (outTrack) *outTrack = track;
+                return clip;
+            }
+        }
+    }
+    return nullptr;
+}
+
+te::Plugin* StudioEngine::findPluginById(te::AudioTrack& track, const std::string& pluginId) const {
+    for (auto* p : track.pluginList.getPlugins()) {
+        if (ensurePluginId(*p) == pluginId) return p;
+    }
+    return nullptr;
+}
+
+double StudioEngine::computeSessionLengthBeats() const {
+    double maxBeat = std::max(meta_.minLengthBeats, meta_.loopEndBeat);
+    if (edit_) {
+        for (auto* track : te::getAudioTracks(*edit_)) {
+            for (auto* clip : track->getClips()) {
+                double endBeat = edit_->tempoSequence.toBeats(clip->getPosition().getEnd()).inBeats();
+                maxBeat = std::max(maxBeat, std::ceil(endBeat / 4.0) * 4.0);
+            }
+        }
+    }
+    return std::max(16.0, maxBeat);
+}
+
+// =============================================================================
+// Serialization
+// =============================================================================
+
+json StudioEngine::serializePlugin(te::Plugin& plugin) const {
+    std::string pid = ensurePluginId(plugin);
+    std::string ptype = plugin.getPluginType().toStdString();
+    std::string friendlyType = ptype;
+    if (ptype == te::FourOscPlugin::xmlTypeName) friendlyType = "four_osc";
+    else if (ptype == te::SamplerPlugin::xmlTypeName) friendlyType = "sampler";
+    else if (ptype == te::EqualiserPlugin::xmlTypeName) friendlyType = "equaliser";
+    else if (ptype == te::CompressorPlugin::xmlTypeName) friendlyType = "compressor";
+    else if (ptype == te::ReverbPlugin::xmlTypeName) friendlyType = "reverb";
+    else if (ptype == te::DelayPlugin::xmlTypeName) friendlyType = "delay";
+    else if (ptype == te::ChorusPlugin::xmlTypeName) friendlyType = "chorus";
+    else if (ptype == te::LowPassPlugin::xmlTypeName) friendlyType = "lowpass";
+    else if (ptype == te::PhaserPlugin::xmlTypeName) friendlyType = "phaser";
+
+    json params = json::array();
+    auto autoParams = plugin.getAutomatableParameters();
+    // Limit FourOsc huge param list to the most musical, studio-critical parameters
+    auto isKeyFourOscParam = [](const std::string& id) {
+        static const std::unordered_set<std::string> keep = {
+            "filterFreq", "filterResonance", "filterAmount",
+            "ampAttack", "ampDecay", "ampSustain", "ampRelease",
+            "reverbMix", "reverbSize", "delayMix", "delayFeedback",
+            "chorusMix", "distortion", "masterLevel"
+        };
+        return keep.count(id) > 0;
+    };
+
+    for (auto* param : autoParams) {
+        if (!param) continue;
+        std::string paramId = param->paramID.toStdString();
+        if (friendlyType == "four_osc" && !isKeyFourOscParam(paramId)) {
+            continue;
+        }
+        auto range = param->getValueRange();
+        params.push_back({
+            {"id", paramId},
+            {"name", param->getParameterName().toStdString()},
+            {"value", param->getCurrentValue()},
+            {"min", range.getStart()},
+            {"max", range.getEnd()},
+            {"defaultValue", param->getDefaultValue().value_or(param->getCurrentValue())},
+            {"label", param->getCurrentValueAsString().toStdString()}
+        });
+    }
+
+    return {
+        {"id", pid},
+        {"type", friendlyType},
+        {"name", plugin.getName().toStdString()},
+        {"enabled", plugin.isEnabled()},
+        {"isInstrument", plugin.isSynth()},
+        {"parameters", params}
+    };
+}
+
+json StudioEngine::serializeClip(te::Clip& clip, const std::string& trackId) const {
+    std::string cid = ensureClipId(clip);
+    auto pos = clip.getPosition();
+    double startBeat = edit_->tempoSequence.toBeats(pos.getStart()).inBeats();
+    double endBeat = edit_->tempoSequence.toBeats(pos.getEnd()).inBeats();
+    double lengthBeats = std::max(0.25, endBeat - startBeat);
+
+    std::string color = clip.state.getProperty(kAmarColor, "").toString().toStdString();
+    if (color.empty()) {
+        color = "#" + clip.getColour().toDisplayString(false).toStdString();
+    }
+
+    json j = {
+        {"id", cid},
+        {"trackId", trackId},
+        {"name", clip.getName().toStdString()},
+        {"color", color},
+        {"startBeat", std::round(startBeat * 1000.0) / 1000.0},
+        {"lengthBeats", std::round(lengthBeats * 1000.0) / 1000.0},
+        {"muted", clip.isMuted()}
+    };
+
+    if (auto* midiClip = dynamic_cast<te::MidiClip*>(&clip)) {
+        j["type"] = "midi";
+        json notesArr = json::array();
+        auto& seq = midiClip->getSequence();
+        for (auto* note : seq.getNotes()) {
+            notesArr.push_back({
+                {"id", ensureNoteId(*note)},
+                {"pitch", note->getNoteNumber()},
+                {"startBeat", std::round(note->getStartBeat().inBeats() * 1000.0) / 1000.0},
+                {"lengthBeats", std::round(note->getLengthBeats().inBeats() * 1000.0) / 1000.0},
+                {"velocity", note->getVelocity()}
+            });
+        }
+        j["notes"] = notesArr;
+    } else if (auto* waveClip = dynamic_cast<te::WaveAudioClip*>(&clip)) {
+        j["type"] = "audio";
+        auto srcFile = waveClip->getOriginalFile();
+        j["sourceFile"] = srcFile.getFullPathName().toStdString();
+        j["offsetSeconds"] = pos.getOffset().inSeconds();
+        j["gainDb"] = waveClip->getGainDB();
+        double bpm = edit_->tempoSequence.getTempo(0)->getBpm();
+        double beatsPerSec = bpm / 60.0;
+        j["fadeInBeats"] = std::round(waveClip->getFadeIn().inSeconds() * beatsPerSec * 1000.0) / 1000.0;
+        j["fadeOutBeats"] = std::round(waveClip->getFadeOut().inSeconds() * beatsPerSec * 1000.0) / 1000.0;
+        j["pitchSemitones"] = waveClip->getPitchChange();
+        j["speedRatio"] = waveClip->getSpeedRatio();
+        j["peaks"] = extractWaveformPeaks(srcFile, 160);
+    } else {
+        j["type"] = "midi";
+        j["notes"] = json::array();
+    }
+
+    return j;
+}
+
+json StudioEngine::serializeTrack(te::AudioTrack& track, int index) const {
+    std::string tid = ensureTrackId(track);
+    std::string ttype = track.state.getProperty(kAmarType, "midi").toString().toStdString();
+    std::string color = track.state.getProperty(kAmarColor, juce::String(defaultTrackColor(index))).toString().toStdString();
+    std::string preset = track.state.getProperty(kAmarPreset, "rhodes").toString().toStdString();
+    bool armed = static_cast<bool>(track.state.getProperty(kAmarArmed, false));
+
+    float volDb = 0.0f;
+    float pan = 0.0f;
+    if (auto* vp = track.getVolumePlugin()) {
+        volDb = te::volumeFaderPositionToDB(vp->getSliderPos());
+        pan = vp->getPan();
+    }
+
+    json pluginsArr = json::array();
+    for (auto* p : track.pluginList.getPlugins()) {
+        if (!p) continue;
+        // Skip internal Volume/LevelMeter from user FX rack list (controlled via channel strip fader/pan)
+        if (dynamic_cast<te::VolumeAndPanPlugin*>(p) != nullptr ||
+            dynamic_cast<te::LevelMeterPlugin*>(p) != nullptr) {
+            continue;
+        }
+        pluginsArr.push_back(serializePlugin(*p));
+    }
+
+    json clipsArr = json::array();
+    for (auto* clip : track.getClips()) {
+        if (!clip) continue;
+        clipsArr.push_back(serializeClip(*clip, tid));
+    }
+
+    return {
+        {"id", tid},
+        {"index", index},
+        {"name", track.getName().toStdString()},
+        {"type", ttype},
+        {"color", color},
+        {"volumeDb", std::round(volDb * 10.0) / 10.0},
+        {"pan", std::round(pan * 100.0) / 100.0},
+        {"mute", track.isMuted(false)},
+        {"solo", track.isSolo(false)},
+        {"armed", armed},
+        {"instrumentPreset", preset},
+        {"plugins", pluginsArr},
+        {"clips", clipsArr}
+    };
+}
+
+json StudioEngine::getSessionState() const {
+    double tempo = 120.0;
+    int tsNum = 4, tsDen = 4;
+    if (edit_) {
+        if (auto* t = edit_->tempoSequence.getTempo(0)) tempo = t->getBpm();
+        if (auto* ts = edit_->tempoSequence.getTimeSig(0)) {
+            tsNum = ts->numerator.get();
+            tsDen = ts->denominator.get();
+        }
+    }
+
+    float masterVolDb = 0.0f;
+    float masterPan = 0.0f;
+    if (edit_) {
+        if (auto vp = edit_->getMasterVolumePlugin()) {
+            masterVolDb = te::volumeFaderPositionToDB(vp->getSliderPos());
+            masterPan = vp->getPan();
+        }
+    }
+
+    json tracksArr = json::array();
+    if (edit_) {
+        int idx = 0;
+        for (auto* track : te::getAudioTracks(*edit_)) {
+            tracksArr.push_back(serializeTrack(*track, idx++));
+        }
+    }
+
+    json markersArr = json::array();
+    for (const auto& m : meta_.markers) {
+        markersArr.push_back({{"id", m.id}, {"name", m.name}, {"beat", m.beat}, {"color", m.color}});
+    }
+
+    return {
+        {"id", meta_.id},
+        {"name", meta_.name},
+        {"filePath", currentEditFile_.getFullPathName().toStdString()},
+        {"tempo", std::round(tempo * 100.0) / 100.0},
+        {"timeSigNumerator", tsNum},
+        {"timeSigDenominator", tsDen},
+        {"keyRoot", meta_.keyRoot},
+        {"keyScale", meta_.keyScale},
+        {"lengthBeats", computeSessionLengthBeats()},
+        {"loopEnabled", meta_.loopEnabled},
+        {"loopStartBeat", meta_.loopStartBeat},
+        {"loopEndBeat", meta_.loopEndBeat},
+        {"playheadBeat", meta_.playheadBeat},
+        {"isPlaying", edit_ ? edit_->getTransport().isPlaying() : false},
+        {"canUndo", !undoStack_.empty()},
+        {"canRedo", !redoStack_.empty()},
+        {"revision", revision_},
+        {"audioRevision", audioRevision_},
+        {"markers", markersArr},
+        {"tracks", tracksArr},
+        {"masterVolumeDb", std::round(masterVolDb * 10.0) / 10.0},
+        {"masterPan", std::round(masterPan * 100.0) / 100.0}
+    };
+}
+
+// =============================================================================
+// Snapshot / Undo / Redo / Transaction Infrastructure
+// =============================================================================
+
+std::string StudioEngine::exportEditXml() const {
+    if (!edit_) return "";
+    edit_->flushState();
+    return edit_->state.toXmlString().toStdString();
+}
+
+bool StudioEngine::restoreFromSnapshot(const std::string& editXml, const json& metaJson) {
+    if (editXml.empty()) return false;
+    auto xml = juce::XmlDocument::parse(juce::String(editXml));
+    if (!xml) return false;
+    auto tree = juce::ValueTree::fromXml(*xml);
+    if (!tree.isValid()) return false;
+
+    if (edit_) {
+        edit_->getTransport().stop(false, false);
+    }
+
+    edit_ = te::loadEditFromState(*engine_, tree);
+    if (!edit_) return false;
+
+    // Reload SamplerPlugin buffers from disk after XML restore
+    for (auto* track : te::getAudioTracks(*edit_)) {
+        for (auto* p : track->pluginList.getPlugins()) {
+            if (auto* sampler = dynamic_cast<te::SamplerPlugin*>(p)) {
+                if (sampler->getNumSounds() == 0) {
+                    std::string preset = track->state.getProperty(kAmarPreset, "drum_kit_lofi").toString().toStdString();
+                    SynthPresets::loadDrumKitIntoSampler(*sampler, drumKitDir_, preset);
+                }
+            }
+        }
+    }
+
+    meta_ = SessionMeta::fromJson(metaJson);
+    return true;
+}
+
+void StudioEngine::pushUndoPoint(const std::string& editXml, const json& metaJson, int rev) {
+    undoStack_.push_back({editXml, metaJson, rev});
+    if (undoStack_.size() > 60) {
+        undoStack_.erase(undoStack_.begin());
+    }
+    redoStack_.clear();
+}
+
+void StudioEngine::finalizeMutation(const std::string& actor, const std::string& title,
+                                    const json& beforeState, const std::string& beforeXml,
+                                    const json& beforeMeta, bool audioChanged) {
+    int revBefore = revision_;
+    ++revision_;
+    if (audioChanged) ++audioRevision_;
+
+    // If inside an active grouped transaction (e.g., an Agent turn), defer ledger commit until commitTransaction()
+    if (!diffEngine_.hasActiveTransaction()) {
+        pushUndoPoint(beforeXml, beforeMeta, revBefore);
+        auto afterState = getSessionState();
+        auto afterXml = exportEditXml();
+        auto afterMeta = meta_.toJson();
+        diffEngine_.recordImmediate(actor, title, revBefore, revision_,
+                                    beforeState, afterState,
+                                    beforeXml, afterXml,
+                                    beforeMeta, afterMeta);
+    }
+    notifyChange();
+}
+
+void StudioEngine::notifyChange() {
+    if (onChange_) {
+        onChange_(getSessionState());
+    }
+}
+
+json StudioEngine::beginTransaction(const std::string& actor, const std::string& title,
+                                    const std::string& prompt) {
+    if (diffEngine_.hasActiveTransaction()) {
+        commitTransaction();
+    }
+    auto beforeState = getSessionState();
+    auto beforeXml = exportEditXml();
+    auto beforeMeta = meta_.toJson();
+
+    // Render and cache the "Before" audio mix so the musician can A/B audition immediately!
+    juce::File beforeAudioFile = renderCacheDir_.getChildFile("before_rev_" + std::to_string(revision_) + ".wav");
+    std::string beforeAudioPath;
+    if (renderEditRangeToFile(beforeAudioFile, 0.0, computeSessionLengthBeats())) {
+        beforeAudioPath = beforeAudioFile.getFullPathName().toStdString();
+    }
+
+    std::string txId = diffEngine_.beginTransaction(
+        actor, title, prompt, revision_,
+        beforeState, beforeXml, beforeMeta, beforeAudioPath);
+
+    return {{"ok", true}, {"transactionId", txId}, {"revisionBefore", revision_}};
+}
+
+json StudioEngine::commitTransaction() {
+    if (!diffEngine_.hasActiveTransaction()) {
+        return {{"ok", false}, {"error", "No active transaction"}};
+    }
+
+    auto active = *diffEngine_.activeTransaction();
+    // Push single grouped undo point representing the entire transaction!
+    pushUndoPoint(active.beforeEditXml, active.beforeMeta, active.revisionBefore);
+
+    ++revision_;
+    ++audioRevision_;
+
+    auto afterState = getSessionState();
+    auto afterXml = exportEditXml();
+    auto afterMeta = meta_.toJson();
+
+    // Render and cache "After" audio for instant A/B auditioning
+    juce::File afterAudioFile = renderCacheDir_.getChildFile("after_" + active.id + ".wav");
+    std::string afterAudioPath;
+    if (renderEditRangeToFile(afterAudioFile, 0.0, computeSessionLengthBeats())) {
+        afterAudioPath = afterAudioFile.getFullPathName().toStdString();
+        // Also populate current mix cache so Playback is instant!
+        cachedMixFile_ = afterAudioFile;
+        cachedMixAudioRevision_ = audioRevision_;
+    }
+
+    auto committed = diffEngine_.commitTransaction(revision_, afterState, afterXml, afterMeta, afterAudioPath);
+    notifyChange();
+
+    return {
+        {"ok", true},
+        {"transaction", committed ? DiffEngine::toPublicJson(*committed) : json(nullptr)},
+        {"session", afterState}
+    };
+}
+
+json StudioEngine::abortTransaction() {
+    if (!diffEngine_.hasActiveTransaction()) {
+        return {{"ok", false}, {"error", "No active transaction"}};
+    }
+    auto active = *diffEngine_.activeTransaction();
+    diffEngine_.abortTransaction();
+    restoreFromSnapshot(active.beforeEditXml, active.beforeMeta);
+    ++revision_;
+    ++audioRevision_;
+    notifyChange();
+    return {{"ok", true}, {"session", getSessionState()}};
+}
+
+json StudioEngine::acceptTransaction(const std::string& txId) {
+    if (!diffEngine_.acceptTransaction(txId)) {
+        return {{"ok", false}, {"error", "Transaction not found"}};
+    }
+    notifyChange();
+    return {{"ok", true}, {"history", diffEngine_.historyJson()}};
+}
+
+json StudioEngine::revertTransaction(const std::string& txId) {
+    const auto* tx = diffEngine_.findTransaction(txId);
+    if (!tx) {
+        return {{"ok", false}, {"error", "Transaction not found"}};
+    }
+    std::string beforeXml = tx->beforeEditXml;
+    json beforeMeta = tx->beforeMeta;
+
+    // Save current state on undo stack so reverting itself can be undone
+    pushUndoPoint(exportEditXml(), meta_.toJson(), revision_);
+
+    if (!restoreFromSnapshot(beforeXml, beforeMeta)) {
+        return {{"ok", false}, {"error", "Failed to restore snapshot"}};
+    }
+
+    diffEngine_.markReverted(txId);
+    ++revision_;
+    ++audioRevision_;
+    notifyChange();
+    return {
+        {"ok", true},
+        {"revertedId", txId},
+        {"session", getSessionState()},
+        {"history", diffEngine_.historyJson()}
+    };
+}
+
+json StudioEngine::undo() {
+    if (undoStack_.empty()) {
+        return {{"ok", false}, {"error", "Nothing to undo"}, {"session", getSessionState()}};
+    }
+    redoStack_.push_back({exportEditXml(), meta_.toJson(), revision_});
+    auto snap = undoStack_.back();
+    undoStack_.pop_back();
+
+    if (!restoreFromSnapshot(snap.editXml, snap.meta)) {
+        return {{"ok", false}, {"error", "Undo failed"}};
+    }
+    ++revision_;
+    ++audioRevision_;
+    notifyChange();
+    return {{"ok", true}, {"session", getSessionState()}, {"history", diffEngine_.historyJson()}};
+}
+
+json StudioEngine::redo() {
+    if (redoStack_.empty()) {
+        return {{"ok", false}, {"error", "Nothing to redo"}, {"session", getSessionState()}};
+    }
+    undoStack_.push_back({exportEditXml(), meta_.toJson(), revision_});
+    auto snap = redoStack_.back();
+    redoStack_.pop_back();
+
+    if (!restoreFromSnapshot(snap.editXml, snap.meta)) {
+        return {{"ok", false}, {"error", "Redo failed"}};
+    }
+    ++revision_;
+    ++audioRevision_;
+    notifyChange();
+    return {{"ok", true}, {"session", getSessionState()}, {"history", diffEngine_.historyJson()}};
+}
+
+// =============================================================================
+// Session Creation / Templates / Persistence
+// =============================================================================
+
+json StudioEngine::newSession(const std::string& name, double tempo,
+                              int keyRoot, const std::string& keyScale) {
+    if (edit_) {
+        edit_->getTransport().stop(false, false);
+    }
+
+    currentEditFile_ = sessionsDir_.getChildFile(genId("session") + ".tracktionedit");
+    edit_ = te::createEmptyEdit(*engine_, currentEditFile_);
+    edit_->ensureNumberOfAudioTracks(0);
+    // Remove any default blank tracks so we start clean
+    while (te::getAudioTracks(*edit_).size() > 0) {
+        edit_->deleteTrack(te::getAudioTracks(*edit_).getFirst());
+    }
+
+    if (auto* t = edit_->tempoSequence.getTempo(0)) {
+        t->setBpm(clampVal(tempo, 40.0, 240.0));
+    }
+
+    meta_ = SessionMeta{};
+    meta_.id = genId("sess");
+    meta_.name = name;
+    meta_.keyRoot = ((keyRoot % 12) + 12) % 12;
+    meta_.keyScale = keyScale;
+    meta_.loopEnabled = true;
+    meta_.loopStartBeat = 0.0;
+    meta_.loopEndBeat = 16.0;
+    meta_.minLengthBeats = 32.0;
+
+    diffEngine_.clear();
+    undoStack_.clear();
+    redoStack_.clear();
+    revision_ = 1;
+    ++audioRevision_;
+    notifyChange();
+
+    return {{"ok", true}, {"session", getSessionState()}};
+}
+
+json StudioEngine::loadTemplate(const std::string& templateName) {
+    if (templateName == "empty") {
+        newSession("Blank Studio Session", 100.0, 0, "minor");
+        return {{"ok", true}, {"session", getSessionState()}};
+    }
+
+    if (templateName == "house_groove") {
+        newSession("Midnight House Sketch", 124.0, 9, "minor"); // A minor
+        meta_.loopEndBeat = 16.0;
+        meta_.markers = {
+            {genId("mk"), "Intro Groove", 0.0, "#22d3ee"},
+            {genId("mk"), "Main Loop", 8.0, "#f59e0b"}
+        };
+
+        auto drumRes = addTrack("House Drums", "drums", "drum_kit_house", "#f43f5e", "system");
+        std::string drumId = drumRes["track"]["id"];
+        json drumNotes = json::array();
+        for (int bar = 0; bar < 4; ++bar) {
+            double b = bar * 4.0;
+            for (int k = 0; k < 4; ++k) {
+                drumNotes.push_back({{"pitch", 36}, {"startBeat", b + k}, {"lengthBeats", 0.25}, {"velocity", 118}});
+                drumNotes.push_back({{"pitch", 46}, {"startBeat", b + k + 0.5}, {"lengthBeats", 0.28}, {"velocity", 90}});
+            }
+            drumNotes.push_back({{"pitch", 39}, {"startBeat", b + 1.0}, {"lengthBeats", 0.25}, {"velocity", 104}});
+            drumNotes.push_back({{"pitch", 39}, {"startBeat", b + 3.0}, {"lengthBeats", 0.25}, {"velocity", 108}});
+        }
+        addMidiClip(drumId, "4-on-Floor Beat", 0.0, 16.0, drumNotes, "system");
+
+        auto chordRes = addTrack("Deep Chords", "midi", "rhodes", "#a855f7", "system");
+        std::string chordId = chordRes["track"]["id"];
+        json chordNotes = json::array();
+        // Am9 -> Fmaj7 -> Dm9 -> Em7 stabs
+        std::vector<std::vector<int>> prog = {
+            {57, 60, 64, 67, 71},
+            {53, 57, 60, 64},
+            {50, 53, 57, 60, 64},
+            {52, 55, 59, 62}
+        };
+        double offsets[] = {0.0, 0.75, 1.5, 2.5, 3.25};
+        for (int bar = 0; bar < 4; ++bar) {
+            for (double off : offsets) {
+                for (int p : prog[bar]) {
+                    chordNotes.push_back({{"pitch", p}, {"startBeat", bar * 4.0 + off}, {"lengthBeats", 0.42}, {"velocity", 88}});
+                }
+            }
+        }
+        addMidiClip(chordId, "House Stabs", 0.0, 16.0, chordNotes, "system");
+        addPlugin(chordId, "reverb", "system");
+
+        auto bassRes = addTrack("Rolling Bass", "midi", "synth_bass", "#22d3ee", "system");
+        std::string bassId = bassRes["track"]["id"];
+        int roots[] = {33, 29, 38, 40};
+        json bassNotes = json::array();
+        for (int bar = 0; bar < 4; ++bar) {
+            double b = bar * 4.0;
+            int r = roots[bar];
+            bassNotes.push_back({{"pitch", r}, {"startBeat", b + 0.0}, {"lengthBeats", 0.4}, {"velocity", 108}});
+            bassNotes.push_back({{"pitch", r}, {"startBeat", b + 0.75}, {"lengthBeats", 0.4}, {"velocity", 96}});
+            bassNotes.push_back({{"pitch", r + 12}, {"startBeat", b + 1.5}, {"lengthBeats", 0.42}, {"velocity", 98}});
+            bassNotes.push_back({{"pitch", r}, {"startBeat", b + 2.0}, {"lengthBeats", 0.4}, {"velocity", 104}});
+            bassNotes.push_back({{"pitch", r + 7}, {"startBeat", b + 2.75}, {"lengthBeats", 0.4}, {"velocity", 94}});
+            bassNotes.push_back({{"pitch", r + 12}, {"startBeat", b + 3.5}, {"lengthBeats", 0.4}, {"velocity", 96}});
+        }
+        addMidiClip(bassId, "Deep Sub Roll", 0.0, 16.0, bassNotes, "system");
+
+        diffEngine_.clear();
+        undoStack_.clear();
+        redoStack_.clear();
+        revision_ = 1;
+        ++audioRevision_;
+        notifyChange();
+        return {{"ok", true}, {"session", getSessionState()}};
+    }
+
+    // Default: "lofi_sketch" — Warm D minor lo-fi neo-soul starter with Drums, Rhodes, Sub Bass & Vinyl Audio Texture!
+    newSession("Late Night Lo-Fi (D Minor)", 88.0, 2, "minor");
+    meta_.loopEndBeat = 16.0;
+    meta_.markers = {
+        {genId("mk"), "A Section (Chords)", 0.0, "#f59e0b"},
+        {genId("mk"), "B Variation", 8.0, "#22d3ee"},
+        {genId("mk"), "Drop / Open", 16.0, "#a855f7"}
+    };
+
+    // 1. Swung Lo-Fi Drums
+    auto drumRes = addTrack("Dusty Drums", "drums", "drum_kit_lofi", "#f43f5e", "system");
+    std::string drumId = drumRes["track"]["id"];
+    json drumNotes = json::array();
+    for (int bar = 0; bar < 4; ++bar) {
+        double b = bar * 4.0;
+        drumNotes.push_back({{"pitch", 36}, {"startBeat", b + 0.0}, {"lengthBeats", 0.3}, {"velocity", 114}});
+        drumNotes.push_back({{"pitch", 36}, {"startBeat", b + (bar % 2 == 0 ? 1.78 : 0.78)}, {"lengthBeats", 0.3}, {"velocity", 96}});
+        drumNotes.push_back({{"pitch", 36}, {"startBeat", b + 2.5}, {"lengthBeats", 0.3}, {"velocity", 104}});
+        drumNotes.push_back({{"pitch", 38}, {"startBeat", b + 1.02}, {"lengthBeats", 0.25}, {"velocity", 102}});
+        drumNotes.push_back({{"pitch", 38}, {"startBeat", b + 3.02}, {"lengthBeats", 0.25}, {"velocity", 106}});
+        drumNotes.push_back({{"pitch", 37}, {"startBeat", b + 2.78}, {"lengthBeats", 0.15}, {"velocity", 58}});
+        for (int h = 0; h < 8; ++h) {
+            bool off = (h % 2 == 1);
+            double pos = b + h * 0.5 + (off ? 0.045 : 0.0);
+            int p = (bar == 3 && h == 7) ? 46 : 42;
+            drumNotes.push_back({{"pitch", p}, {"startBeat", pos}, {"lengthBeats", p == 46 ? 0.35 : 0.18}, {"velocity", off ? 62 : 84}});
+        }
+    }
+    addMidiClip(drumId, "Boom-Bap Groove", 0.0, 16.0, drumNotes, "system");
+    updateTrack(drumId, {{"volumeDb", -1.5}}, "system");
+
+    // 2. Rhodes Electric Piano (Dm9 -> Gm9 -> Bbmaj7 -> A7sus4)
+    auto keysRes = addTrack("Warm Rhodes", "midi", "rhodes", "#f59e0b", "system");
+    std::string keysId = keysRes["track"]["id"];
+    json keyNotes = json::array();
+    std::vector<std::vector<int>> chords = {
+        {50, 57, 60, 64, 65}, // Dm9
+        {55, 58, 62, 65, 69}, // Gm9
+        {46, 53, 57, 60, 62}, // Bbmaj9
+        {45, 52, 55, 60, 64}  // Am7/A9
+    };
+    for (int bar = 0; bar < 4; ++bar) {
+        double b = bar * 4.0;
+        const auto& ch = chords[bar];
+        for (size_t i = 0; i < ch.size(); ++i) {
+            double roll = i * 0.032;
+            keyNotes.push_back({
+                {"pitch", ch[i]},
+                {"startBeat", b + roll},
+                {"lengthBeats", 3.6 - roll},
+                {"velocity", 78 + static_cast<int>(i) * 4}
+            });
+        }
+        if (bar % 2 == 1) {
+            for (size_t i = 1; i < ch.size(); ++i) {
+                keyNotes.push_back({
+                    {"pitch", ch[i]},
+                    {"startBeat", b + 2.5 + i * 0.02},
+                    {"lengthBeats", 1.1},
+                    {"velocity", 64}
+                });
+            }
+        }
+    }
+    addMidiClip(keysId, "Dm9 Neo-Soul Chords", 0.0, 16.0, keyNotes, "system");
+    addPlugin(keysId, "reverb", "system");
+    updateTrack(keysId, {{"volumeDb", -2.5}}, "system");
+
+    // 3. Warm Sub Bass
+    auto bassRes = addTrack("Sub Bass", "midi", "sub_bass", "#22d3ee", "system");
+    std::string bassId = bassRes["track"]["id"];
+    int bassRoots[] = {38, 43, 34, 33};
+    json bassNotes = json::array();
+    for (int bar = 0; bar < 4; ++bar) {
+        double b = bar * 4.0;
+        int r = bassRoots[bar];
+        bassNotes.push_back({{"pitch", r}, {"startBeat", b + 0.0}, {"lengthBeats", 1.3}, {"velocity", 104}});
+        bassNotes.push_back({{"pitch", r + 7}, {"startBeat", b + 1.5}, {"lengthBeats", 0.8}, {"velocity", 88}});
+        bassNotes.push_back({{"pitch", r}, {"startBeat", b + 2.5}, {"lengthBeats", 0.9}, {"velocity", 98}});
+        bassNotes.push_back({{"pitch", r + 12}, {"startBeat", b + 3.5}, {"lengthBeats", 0.4}, {"velocity", 84}});
+    }
+    addMidiClip(bassId, "Warm Root Bass", 0.0, 16.0, bassNotes, "system");
+    updateTrack(bassId, {{"volumeDb", -2.0}}, "system");
+
+    // 4. Real Audio Track with Vinyl Atmosphere texture clip!
+    auto texRes = addTrack("Vinyl Atmosphere", "audio", "none", "#10b981", "system");
+    std::string texId = texRes["track"]["id"];
+    generateAudioClip(texId, "vinyl_texture", 0.0, 4, "system");
+    updateTrack(texId, {{"volumeDb", -9.0}}, "system");
+
+    // Clear initial setup transactions so history starts clean
+    diffEngine_.clear();
+    undoStack_.clear();
+    redoStack_.clear();
+    revision_ = 1;
+    ++audioRevision_;
+    notifyChange();
+    return {{"ok", true}, {"session", getSessionState()}};
+}
+
+json StudioEngine::saveSessionToFile(const std::string& filePath) {
+    juce::File target = filePath.empty()
+        ? sessionsDir_.getChildFile(juce::File::createLegalFileName(juce::String(meta_.name)) + ".tracktionedit")
+        : juce::File(filePath);
+    target.getParentDirectory().createDirectory();
+
+    edit_->flushState();
+    // Embed Amartrack metadata cleanly inside the Edit ValueTree so .tracktionedit is self-contained
+    edit_->state.setProperty("amartrackMeta", juce::String(meta_.toJson().dump()), nullptr);
+
+    bool ok = te::EditFileOperations(*edit_).saveAs(target, true);
+    if (ok) {
+        currentEditFile_ = target;
+    }
+    return {
+        {"ok", ok},
+        {"filePath", target.getFullPathName().toStdString()},
+        {"session", getSessionState()}
+    };
+}
+
+json StudioEngine::loadSessionFromFile(const std::string& filePath) {
+    juce::File f(filePath);
+    if (!f.existsAsFile()) {
+        return {{"ok", false}, {"error", "File not found: " + filePath}};
+    }
+
+    auto loaded = te::loadEditFromFile(*engine_, f);
+    if (!loaded) {
+        return {{"ok", false}, {"error", "Failed to parse .tracktionedit file"}};
+    }
+
+    if (edit_) edit_->getTransport().stop(false, false);
+    edit_ = std::move(loaded);
+    currentEditFile_ = f;
+
+    if (edit_->state.hasProperty("amartrackMeta")) {
+        try {
+            meta_ = SessionMeta::fromJson(json::parse(edit_->state.getProperty("amartrackMeta").toString().toStdString()));
+        } catch (...) {
+            meta_.name = f.getFileNameWithoutExtension().toStdString();
+        }
+    } else {
+        meta_.name = f.getFileNameWithoutExtension().toStdString();
+    }
+
+    diffEngine_.clear();
+    undoStack_.clear();
+    redoStack_.clear();
+    ++revision_;
+    ++audioRevision_;
+    notifyChange();
+    return {{"ok", true}, {"session", getSessionState()}};
+}
+
+json StudioEngine::listSavedSessions() const {
+    json arr = json::array();
+    auto files = sessionsDir_.findChildFiles(juce::File::findFiles, false, "*.tracktionedit");
+    for (const auto& f : files) {
+        arr.push_back({
+            {"name", f.getFileNameWithoutExtension().toStdString()},
+            {"filePath", f.getFullPathName().toStdString()},
+            {"sizeBytes", f.getSize()},
+            {"modifiedAt", f.getLastModificationTime().toISO8601(true).toStdString()}
+        });
+    }
+    return {{"ok", true}, {"sessions", arr}};
+}
+
+// =============================================================================
+// Transport & Global Controls
+// =============================================================================
+
+json StudioEngine::setTempo(double bpm, const std::string& actor) {
+    auto beforeState = getSessionState();
+    auto beforeXml = exportEditXml();
+    auto beforeMeta = meta_.toJson();
+
+    bpm = clampVal(bpm, 40.0, 240.0);
+    if (auto* t = edit_->tempoSequence.getTempo(0)) {
+        t->set(te::BeatPosition::fromBeats(0.0), bpm, 0.0f, true);
+    }
+
+    finalizeMutation(actor, "Set tempo to " + std::to_string(static_cast<int>(std::round(bpm))) + " BPM",
+                     beforeState, beforeXml, beforeMeta, true);
+    return {{"ok", true}, {"session", getSessionState()}};
+}
+
+json StudioEngine::setTimeSignature(int numerator, int denominator, const std::string& actor) {
+    auto beforeState = getSessionState();
+    auto beforeXml = exportEditXml();
+    auto beforeMeta = meta_.toJson();
+
+    numerator = std::clamp(numerator, 2, 12);
+    if (denominator != 2 && denominator != 4 && denominator != 8 && denominator != 16) denominator = 4;
+    if (auto* ts = edit_->tempoSequence.getTimeSig(0)) {
+        ts->numerator = numerator;
+        ts->denominator = denominator;
+    }
+
+    finalizeMutation(actor, "Set time signature to " + std::to_string(numerator) + "/" + std::to_string(denominator),
+                     beforeState, beforeXml, beforeMeta, false);
+    return {{"ok", true}, {"session", getSessionState()}};
+}
+
+json StudioEngine::setKey(int keyRoot, const std::string& keyScale, const std::string& actor) {
+    auto beforeState = getSessionState();
+    auto beforeXml = exportEditXml();
+    auto beforeMeta = meta_.toJson();
+
+    meta_.keyRoot = ((keyRoot % 12) + 12) % 12;
+    meta_.keyScale = keyScale;
+
+    finalizeMutation(actor, "Set key signature", beforeState, beforeXml, beforeMeta, false);
+    return {{"ok", true}, {"session", getSessionState()}};
+}
+
+json StudioEngine::setLoop(bool enabled, double startBeat, double endBeat) {
+    meta_.loopEnabled = enabled;
+    meta_.loopStartBeat = std::max(0.0, startBeat);
+    meta_.loopEndBeat = std::max(meta_.loopStartBeat + 1.0, endBeat);
+    auto& transport = edit_->getTransport();
+    transport.looping = enabled;
+    transport.setLoopRange({
+        edit_->tempoSequence.toTime(te::BeatPosition::fromBeats(meta_.loopStartBeat)),
+        edit_->tempoSequence.toTime(te::BeatPosition::fromBeats(meta_.loopEndBeat))
+    });
+    notifyChange();
+    return {{"ok", true}, {"session", getSessionState()}};
+}
+
+json StudioEngine::setPlayhead(double beat) {
+    meta_.playheadBeat = std::max(0.0, beat);
+    edit_->getTransport().setPosition(edit_->tempoSequence.toTime(te::BeatPosition::fromBeats(meta_.playheadBeat)));
+    return {{"ok", true}, {"playheadBeat", meta_.playheadBeat}};
+}
+
+json StudioEngine::setMasterMix(double volumeDb, double pan, const std::string& actor) {
+    auto beforeState = getSessionState();
+    auto beforeXml = exportEditXml();
+    auto beforeMeta = meta_.toJson();
+
+    if (auto vp = edit_->getMasterVolumePlugin()) {
+        vp->setSliderPos(te::decibelsToVolumeFaderPosition(static_cast<float>(clampVal(volumeDb, -60.0, 6.0))));
+        vp->setPan(static_cast<float>(clampVal(pan, -1.0, 1.0)));
+    }
+    finalizeMutation(actor, "Adjust master bus", beforeState, beforeXml, beforeMeta, true);
+    return {{"ok", true}, {"session", getSessionState()}};
+}
+
+// =============================================================================
+// Tracks
+// =============================================================================
+
+json StudioEngine::addTrack(const std::string& name, const std::string& type,
+                            const std::string& instrumentPreset, const std::string& color,
+                            const std::string& actor) {
+    auto beforeState = getSessionState();
+    auto beforeXml = exportEditXml();
+    auto beforeMeta = meta_.toJson();
+
+    auto existingTracks = te::getAudioTracks(*edit_);
+    int newIdx = existingTracks.size();
+    auto track = edit_->insertNewAudioTrack(te::TrackInsertPoint::getEndOfTracks(*edit_), nullptr);
+    if (!track) {
+        return {{"ok", false}, {"error", "Failed to create Tracktion AudioTrack"}};
+    }
+
+    std::string tid = ensureTrackId(*track);
+    track->setName(juce::String(name.empty() ? ("Track " + std::to_string(newIdx + 1)) : name));
+    std::string effType = type.empty() ? "midi" : type;
+    std::string effColor = color.empty() ? defaultTrackColor(newIdx) : color;
+    std::string effPreset = instrumentPreset;
+    if (effPreset.empty()) {
+        if (effType == "drums") effPreset = "drum_kit_lofi";
+        else if (effType == "midi") effPreset = "rhodes";
+        else effPreset = "none";
+    }
+
+    track->state.setProperty(kAmarType, juce::String(effType), nullptr);
+    track->state.setProperty(kAmarColor, juce::String(effColor), nullptr);
+    track->state.setProperty(kAmarPreset, juce::String(effPreset), nullptr);
+    track->state.setProperty(kAmarArmed, false, nullptr);
+
+    // Attach real Tracktion Engine instrument plugin
+    if (effType == "drums" || effPreset.rfind("drum_kit", 0) == 0) {
+        auto plugin = edit_->getPluginCache().createNewPlugin(te::SamplerPlugin::xmlTypeName, {});
+        if (plugin) {
+            track->pluginList.insertPlugin(plugin, 0, nullptr);
+            ensurePluginId(*plugin);
+            if (auto* sampler = dynamic_cast<te::SamplerPlugin*>(plugin.get())) {
+                SynthPresets::loadDrumKitIntoSampler(*sampler, drumKitDir_, effPreset);
+            }
+        }
+    } else if (effType == "midi" && effPreset != "none") {
+        auto plugin = edit_->getPluginCache().createNewPlugin(te::FourOscPlugin::xmlTypeName, {});
+        if (plugin) {
+            track->pluginList.insertPlugin(plugin, 0, nullptr);
+            ensurePluginId(*plugin);
+            if (auto* synth = dynamic_cast<te::FourOscPlugin*>(plugin.get())) {
+                SynthPresets::applyFourOscPreset(*synth, effPreset);
+            }
+        }
+    }
+
+    if (actor != "system") {
+        finalizeMutation(actor, "Add track \"" + track->getName().toStdString() + "\"",
+                         beforeState, beforeXml, beforeMeta, true);
+    }
+
+    return {
+        {"ok", true},
+        {"track", serializeTrack(*track, newIdx)},
+        {"session", getSessionState()}
+    };
+}
+
+json StudioEngine::updateTrack(const std::string& trackId, const json& patch,
+                               const std::string& actor) {
+    auto* track = findTrackById(trackId);
+    if (!track) return {{"ok", false}, {"error", "Track not found: " + trackId}};
+
+    auto beforeState = getSessionState();
+    auto beforeXml = exportEditXml();
+    auto beforeMeta = meta_.toJson();
+
+    bool audioChanged = false;
+    if (patch.contains("name") && patch["name"].is_string()) {
+        track->setName(juce::String(patch["name"].get<std::string>()));
+    }
+    if (patch.contains("color") && patch["color"].is_string()) {
+        track->state.setProperty(kAmarColor, juce::String(patch["color"].get<std::string>()), nullptr);
+    }
+    if (patch.contains("mute") && patch["mute"].is_boolean()) {
+        track->setMute(patch["mute"].get<bool>());
+        audioChanged = true;
+    }
+    if (patch.contains("solo") && patch["solo"].is_boolean()) {
+        track->setSolo(patch["solo"].get<bool>());
+        audioChanged = true;
+    }
+    if (patch.contains("armed") && patch["armed"].is_boolean()) {
+        track->state.setProperty(kAmarArmed, patch["armed"].get<bool>(), nullptr);
+    }
+    if (auto* vp = track->getVolumePlugin()) {
+        if (patch.contains("volumeDb") && patch["volumeDb"].is_number()) {
+            float db = static_cast<float>(clampVal(patch["volumeDb"].get<double>(), -60.0, 6.0));
+            vp->setSliderPos(te::decibelsToVolumeFaderPosition(db));
+            audioChanged = true;
+        }
+        if (patch.contains("pan") && patch["pan"].is_number()) {
+            vp->setPan(static_cast<float>(clampVal(patch["pan"].get<double>(), -1.0, 1.0)));
+            audioChanged = true;
+        }
+    }
+    if (patch.contains("instrumentPreset") && patch["instrumentPreset"].is_string()) {
+        std::string newPreset = patch["instrumentPreset"].get<std::string>();
+        track->state.setProperty(kAmarPreset, juce::String(newPreset), nullptr);
+        audioChanged = true;
+
+        bool applied = false;
+        for (auto* p : track->pluginList.getPlugins()) {
+            if (auto* synth = dynamic_cast<te::FourOscPlugin*>(p)) {
+                if (newPreset.rfind("drum_kit", 0) != 0) {
+                    SynthPresets::applyFourOscPreset(*synth, newPreset);
+                    applied = true;
+                    break;
+                }
+            } else if (auto* sampler = dynamic_cast<te::SamplerPlugin*>(p)) {
+                if (newPreset.rfind("drum_kit", 0) == 0) {
+                    SynthPresets::loadDrumKitIntoSampler(*sampler, drumKitDir_, newPreset);
+                    applied = true;
+                    break;
+                }
+            }
+        }
+        if (!applied && newPreset != "none") {
+            // Remove existing synth/sampler and insert matching one
+            for (auto* p : track->pluginList.getPlugins()) {
+                if (p->isSynth()) p->deleteFromParent();
+            }
+            if (newPreset.rfind("drum_kit", 0) == 0) {
+                auto plugin = edit_->getPluginCache().createNewPlugin(te::SamplerPlugin::xmlTypeName, {});
+                if (plugin) {
+                    track->pluginList.insertPlugin(plugin, 0, nullptr);
+                    ensurePluginId(*plugin);
+                    SynthPresets::loadDrumKitIntoSampler(*static_cast<te::SamplerPlugin*>(plugin.get()), drumKitDir_, newPreset);
+                }
+            } else {
+                auto plugin = edit_->getPluginCache().createNewPlugin(te::FourOscPlugin::xmlTypeName, {});
+                if (plugin) {
+                    track->pluginList.insertPlugin(plugin, 0, nullptr);
+                    ensurePluginId(*plugin);
+                    SynthPresets::applyFourOscPreset(*static_cast<te::FourOscPlugin*>(plugin.get()), newPreset);
+                }
+            }
+        }
+    }
+
+    if (actor != "system") {
+        finalizeMutation(actor, "Update track \"" + track->getName().toStdString() + "\"",
+                         beforeState, beforeXml, beforeMeta, audioChanged);
+    }
+
+    return {{"ok", true}, {"session", getSessionState()}};
+}
+
+json StudioEngine::deleteTrack(const std::string& trackId, const std::string& actor) {
+    auto* track = findTrackById(trackId);
+    if (!track) return {{"ok", false}, {"error", "Track not found: " + trackId}};
+
+    auto beforeState = getSessionState();
+    auto beforeXml = exportEditXml();
+    auto beforeMeta = meta_.toJson();
+    std::string tname = track->getName().toStdString();
+
+    edit_->deleteTrack(track);
+    finalizeMutation(actor, "Delete track \"" + tname + "\"", beforeState, beforeXml, beforeMeta, true);
+    return {{"ok", true}, {"session", getSessionState()}};
+}
+
+// =============================================================================
+// Clips (MIDI & Audio)
+// =============================================================================
+
+json StudioEngine::addMidiClip(const std::string& trackId, const std::string& name,
+                               double startBeat, double lengthBeats,
+                               const json& notes, const std::string& actor) {
+    auto* track = findTrackById(trackId);
+    if (!track) return {{"ok", false}, {"error", "Track not found: " + trackId}};
+
+    auto beforeState = getSessionState();
+    auto beforeXml = exportEditXml();
+    auto beforeMeta = meta_.toJson();
+
+    startBeat = std::max(0.0, startBeat);
+    lengthBeats = std::max(0.25, lengthBeats);
+
+    auto startTime = edit_->tempoSequence.toTime(te::BeatPosition::fromBeats(startBeat));
+    auto endTime = edit_->tempoSequence.toTime(te::BeatPosition::fromBeats(startBeat + lengthBeats));
+
+    auto clip = track->insertMIDIClip(juce::String(name.empty() ? "MIDI Clip" : name),
+                                      {startTime, endTime}, nullptr);
+    if (!clip) {
+        return {{"ok", false}, {"error", "Failed to create MidiClip"}};
+    }
+
+    ensureClipId(*clip);
+    clip->state.setProperty(kAmarColor, track->state.getProperty(kAmarColor, "#f59e0b"), nullptr);
+
+    if (notes.is_array()) {
+        auto& seq = clip->getSequence();
+        for (const auto& n : notes) {
+            int pitch = std::clamp(n.value("pitch", 60), 0, 127);
+            double nb = std::max(0.0, n.value("startBeat", 0.0));
+            double nl = std::max(0.05, n.value("lengthBeats", 0.5));
+            int vel = std::clamp(n.value("velocity", 96), 1, 127);
+            auto* added = seq.addNote(pitch,
+                                      te::BeatPosition::fromBeats(nb),
+                                      te::BeatDuration::fromBeats(nl),
+                                      vel, 0, nullptr);
+            if (added) {
+                if (n.contains("id") && n["id"].is_string() && !n["id"].get<std::string>().empty()) {
+                    added->state.setProperty(kAmarId, juce::String(n["id"].get<std::string>()), nullptr);
+                } else {
+                    ensureNoteId(*added);
+                }
+            }
+        }
+    }
+
+    if (actor != "system") {
+        finalizeMutation(actor, "Add MIDI clip \"" + clip->getName().toStdString() + "\"",
+                         beforeState, beforeXml, beforeMeta, true);
+    }
+
+    return {
+        {"ok", true},
+        {"clip", serializeClip(*clip, trackId)},
+        {"session", getSessionState()}
+    };
+}
+
+json StudioEngine::addAudioClip(const std::string& trackId, const std::string& name,
+                                const std::string& sourceFilePath, double startBeat,
+                                double lengthBeats, const std::string& actor) {
+    auto* track = findTrackById(trackId);
+    if (!track) return {{"ok", false}, {"error", "Track not found: " + trackId}};
+
+    juce::File srcFile(sourceFilePath);
+    if (!srcFile.existsAsFile()) {
+        return {{"ok", false}, {"error", "Audio file not found: " + sourceFilePath}};
+    }
+
+    auto beforeState = getSessionState();
+    auto beforeXml = exportEditXml();
+    auto beforeMeta = meta_.toJson();
+
+    te::AudioFile audioFile(*engine_, srcFile);
+    double srcDurationSec = audioFile.getLength();
+    if (srcDurationSec <= 0.01) srcDurationSec = 2.0;
+
+    startBeat = std::max(0.0, startBeat);
+    auto startTime = edit_->tempoSequence.toTime(te::BeatPosition::fromBeats(startBeat));
+    te::TimePosition endTime;
+    if (lengthBeats > 0.0) {
+        endTime = edit_->tempoSequence.toTime(te::BeatPosition::fromBeats(startBeat + lengthBeats));
+    } else {
+        endTime = startTime + te::TimeDuration::fromSeconds(srcDurationSec);
+    }
+
+    te::ClipPosition clipPos{{startTime, endTime}, te::TimeDuration::fromSeconds(0.0)};
+    auto clip = track->insertWaveClip(juce::String(name.empty() ? srcFile.getFileNameWithoutExtension().toStdString() : name),
+                                      srcFile, clipPos, false);
+    if (!clip) {
+        return {{"ok", false}, {"error", "Failed to create WaveAudioClip"}};
+    }
+
+    ensureClipId(*clip);
+    clip->state.setProperty(kAmarColor, track->state.getProperty(kAmarColor, "#10b981"), nullptr);
+
+    if (actor != "system") {
+        finalizeMutation(actor, "Add audio clip \"" + clip->getName().toStdString() + "\"",
+                         beforeState, beforeXml, beforeMeta, true);
+    }
+
+    return {
+        {"ok", true},
+        {"clip", serializeClip(*clip, trackId)},
+        {"session", getSessionState()}
+    };
+}
+
+json StudioEngine::generateAudioClip(const std::string& trackId, const std::string& style,
+                                     double startBeat, int bars, const std::string& actor) {
+    double bpm = edit_->tempoSequence.getTempo(0)->getBpm();
+    bars = std::clamp(bars, 1, 16);
+    juce::File wav = DrumKitGenerator::generateDemoAudioClip(audioDir_, style, bpm, bars);
+    std::string clipName = style == "vinyl_texture" ? "Vinyl Texture"
+                         : style == "synth_riser"   ? "Synth Riser"
+                         : "Ambient Stem";
+    return addAudioClip(trackId, clipName, wav.getFullPathName().toStdString(),
+                        startBeat, bars * 4.0, actor);
+}
+
+json StudioEngine::updateClip(const std::string& clipId, const json& patch,
+                              const std::string& actor) {
+    te::AudioTrack* track = nullptr;
+    auto* clip = findClipById(clipId, &track);
+    if (!clip || !track) return {{"ok", false}, {"error", "Clip not found: " + clipId}};
+
+    auto beforeState = getSessionState();
+    auto beforeXml = exportEditXml();
+    auto beforeMeta = meta_.toJson();
+
+    if (patch.contains("name") && patch["name"].is_string()) {
+        clip->setName(juce::String(patch["name"].get<std::string>()));
+    }
+    if (patch.contains("muted") && patch["muted"].is_boolean()) {
+        clip->setMuted(patch["muted"].get<bool>());
+    }
+    if (patch.contains("startBeat") || patch.contains("lengthBeats")) {
+        auto pos = clip->getPosition();
+        double curStart = edit_->tempoSequence.toBeats(pos.getStart()).inBeats();
+        double curLen = edit_->tempoSequence.toBeats(pos.getEnd()).inBeats() - curStart;
+        double newStart = std::max(0.0, patch.value("startBeat", curStart));
+        double newLen = std::max(0.25, patch.value("lengthBeats", curLen));
+
+        auto tStart = edit_->tempoSequence.toTime(te::BeatPosition::fromBeats(newStart));
+        auto tEnd = edit_->tempoSequence.toTime(te::BeatPosition::fromBeats(newStart + newLen));
+        clip->setStart(tStart, false, true);
+        clip->setEnd(tEnd, true);
+    }
+
+    if (auto* waveClip = dynamic_cast<te::WaveAudioClip*>(clip)) {
+        double bpm = edit_->tempoSequence.getTempo(0)->getBpm();
+        double secPerBeat = 60.0 / std::max(40.0, bpm);
+
+        if (patch.contains("gainDb") && patch["gainDb"].is_number()) {
+            waveClip->setGainDB(static_cast<float>(clampVal(patch["gainDb"].get<double>(), -48.0, 12.0)));
+        }
+        if (patch.contains("fadeInBeats") && patch["fadeInBeats"].is_number()) {
+            double fSec = std::max(0.0, patch["fadeInBeats"].get<double>() * secPerBeat);
+            waveClip->setFadeIn(te::TimeDuration::fromSeconds(fSec));
+        }
+        if (patch.contains("fadeOutBeats") && patch["fadeOutBeats"].is_number()) {
+            double fSec = std::max(0.0, patch["fadeOutBeats"].get<double>() * secPerBeat);
+            waveClip->setFadeOut(te::TimeDuration::fromSeconds(fSec));
+        }
+        if (patch.contains("offsetSeconds") && patch["offsetSeconds"].is_number()) {
+            waveClip->setOffset(te::TimeDuration::fromSeconds(std::max(0.0, patch["offsetSeconds"].get<double>())));
+        }
+        if (patch.contains("pitchSemitones") && patch["pitchSemitones"].is_number()) {
+            waveClip->setPitchChange(static_cast<float>(clampVal(patch["pitchSemitones"].get<double>(), -24.0, 24.0)));
+        }
+        if (patch.contains("speedRatio") && patch["speedRatio"].is_number()) {
+            waveClip->setSpeedRatio(clampVal(patch["speedRatio"].get<double>(), 0.25, 4.0));
+        }
+    }
+
+    finalizeMutation(actor, "Edit clip \"" + clip->getName().toStdString() + "\"",
+                     beforeState, beforeXml, beforeMeta, true);
+    return {{"ok", true}, {"clip", serializeClip(*clip, ensureTrackId(*track))}, {"session", getSessionState()}};
+}
+
+json StudioEngine::splitClip(const std::string& clipId, double splitBeat,
+                             const std::string& actor) {
+    te::AudioTrack* track = nullptr;
+    auto* clip = findClipById(clipId, &track);
+    if (!clip || !track) return {{"ok", false}, {"error", "Clip not found: " + clipId}};
+
+    double startBeat = edit_->tempoSequence.toBeats(clip->getPosition().getStart()).inBeats();
+    double endBeat = edit_->tempoSequence.toBeats(clip->getPosition().getEnd()).inBeats();
+    if (splitBeat <= startBeat + 0.05 || splitBeat >= endBeat - 0.05) {
+        return {{"ok", false}, {"error", "Split beat must lie strictly inside the clip range"}};
+    }
+
+    auto beforeState = getSessionState();
+    auto beforeXml = exportEditXml();
+    auto beforeMeta = meta_.toJson();
+
+    auto splitTime = edit_->tempoSequence.toTime(te::BeatPosition::fromBeats(splitBeat));
+    auto* rightClip = track->splitClip(*clip, splitTime);
+    if (!rightClip) {
+        return {{"ok", false}, {"error", "Tracktion splitClip failed"}};
+    }
+
+    // Assign fresh amarId to the newly created right-hand clip & its notes
+    rightClip->state.setProperty(kAmarId, juce::String(genId("clp")), nullptr);
+    if (auto* mc = dynamic_cast<te::MidiClip*>(rightClip)) {
+        for (auto* n : mc->getSequence().getNotes()) {
+            n->state.setProperty(kAmarId, juce::String(genId("nt")), nullptr);
+        }
+    }
+
+    finalizeMutation(actor, "Split clip \"" + clip->getName().toStdString() + "\"",
+                     beforeState, beforeXml, beforeMeta, true);
+    return {
+        {"ok", true},
+        {"rightClip", serializeClip(*rightClip, ensureTrackId(*track))},
+        {"session", getSessionState()}
+    };
+}
+
+json StudioEngine::duplicateClip(const std::string& clipId, double targetStartBeat,
+                                 const std::string& actor) {
+    te::AudioTrack* track = nullptr;
+    auto* clip = findClipById(clipId, &track);
+    if (!clip || !track) return {{"ok", false}, {"error", "Clip not found: " + clipId}};
+
+    double startBeat = edit_->tempoSequence.toBeats(clip->getPosition().getStart()).inBeats();
+    double endBeat = edit_->tempoSequence.toBeats(clip->getPosition().getEnd()).inBeats();
+    double lenBeats = std::max(0.25, endBeat - startBeat);
+    double destStart = (targetStartBeat >= 0.0) ? targetStartBeat : endBeat;
+
+    std::string tid = ensureTrackId(*track);
+    if (auto* mc = dynamic_cast<te::MidiClip*>(clip)) {
+        json notesCopy = json::array();
+        for (auto* n : mc->getSequence().getNotes()) {
+            notesCopy.push_back({
+                {"pitch", n->getNoteNumber()},
+                {"startBeat", n->getStartBeat().inBeats()},
+                {"lengthBeats", n->getLengthBeats().inBeats()},
+                {"velocity", n->getVelocity()}
+            });
+        }
+        return addMidiClip(tid, clip->getName().toStdString() + " (Copy)",
+                           destStart, lenBeats, notesCopy, actor);
+    } else if (auto* wc = dynamic_cast<te::WaveAudioClip*>(clip)) {
+        return addAudioClip(tid, clip->getName().toStdString() + " (Copy)",
+                            wc->getOriginalFile().getFullPathName().toStdString(),
+                            destStart, lenBeats, actor);
+    }
+
+    return {{"ok", false}, {"error", "Unsupported clip type"}};
+}
+
+json StudioEngine::deleteClip(const std::string& clipId, const std::string& actor) {
+    te::AudioTrack* track = nullptr;
+    auto* clip = findClipById(clipId, &track);
+    if (!clip || !track) return {{"ok", false}, {"error", "Clip not found: " + clipId}};
+
+    auto beforeState = getSessionState();
+    auto beforeXml = exportEditXml();
+    auto beforeMeta = meta_.toJson();
+    std::string cname = clip->getName().toStdString();
+
+    clip->removeFromParent();
+    finalizeMutation(actor, "Delete clip \"" + cname + "\"", beforeState, beforeXml, beforeMeta, true);
+    return {{"ok", true}, {"session", getSessionState()}};
+}
+
+// =============================================================================
+// MIDI Note Operations
+// =============================================================================
+
+json StudioEngine::addNotes(const std::string& clipId, const json& notesArray,
+                            const std::string& actor) {
+    te::AudioTrack* track = nullptr;
+    auto* clip = findClipById(clipId, &track);
+    auto* mc = dynamic_cast<te::MidiClip*>(clip);
+    if (!mc) return {{"ok", false}, {"error", "MIDI clip not found: " + clipId}};
+
+    auto beforeState = getSessionState();
+    auto beforeXml = exportEditXml();
+    auto beforeMeta = meta_.toJson();
+
+    auto& seq = mc->getSequence();
+    json createdIds = json::array();
+    if (notesArray.is_array()) {
+        for (const auto& n : notesArray) {
+            int pitch = std::clamp(n.value("pitch", 60), 0, 127);
+            double nb = std::max(0.0, n.value("startBeat", 0.0));
+            double nl = std::max(0.05, n.value("lengthBeats", 0.5));
+            int vel = std::clamp(n.value("velocity", 96), 1, 127);
+            if (auto* added = seq.addNote(pitch, te::BeatPosition::fromBeats(nb),
+                                          te::BeatDuration::fromBeats(nl), vel, 0, nullptr)) {
+                createdIds.push_back(ensureNoteId(*added));
+            }
+        }
+    }
+
+    finalizeMutation(actor, "Add " + std::to_string(createdIds.size()) + " notes to \"" + mc->getName().toStdString() + "\"",
+                     beforeState, beforeXml, beforeMeta, true);
+    return {{"ok", true}, {"noteIds", createdIds}, {"session", getSessionState()}};
+}
+
+json StudioEngine::updateNote(const std::string& clipId, const std::string& noteId,
+                              const json& patch, const std::string& actor) {
+    te::AudioTrack* track = nullptr;
+    auto* mc = dynamic_cast<te::MidiClip*>(findClipById(clipId, &track));
+    if (!mc) return {{"ok", false}, {"error", "MIDI clip not found: " + clipId}};
+
+    te::MidiNote* target = nullptr;
+    for (auto* n : mc->getSequence().getNotes()) {
+        if (ensureNoteId(*n) == noteId) {
+            target = n;
+            break;
+        }
+    }
+    if (!target) return {{"ok", false}, {"error", "Note not found: " + noteId}};
+
+    auto beforeState = getSessionState();
+    auto beforeXml = exportEditXml();
+    auto beforeMeta = meta_.toJson();
+
+    if (patch.contains("pitch") && patch["pitch"].is_number()) {
+        target->setNoteNumber(std::clamp(patch["pitch"].get<int>(), 0, 127), nullptr);
+    }
+    if (patch.contains("velocity") && patch["velocity"].is_number()) {
+        target->setVelocity(std::clamp(patch["velocity"].get<int>(), 1, 127), nullptr);
+    }
+    if (patch.contains("startBeat") || patch.contains("lengthBeats")) {
+        double sb = std::max(0.0, patch.value("startBeat", target->getStartBeat().inBeats()));
+        double lb = std::max(0.05, patch.value("lengthBeats", target->getLengthBeats().inBeats()));
+        target->setStartAndLength(te::BeatPosition::fromBeats(sb), te::BeatDuration::fromBeats(lb), nullptr);
+    }
+
+    finalizeMutation(actor, "Edit MIDI note in \"" + mc->getName().toStdString() + "\"",
+                     beforeState, beforeXml, beforeMeta, true);
+    return {{"ok", true}, {"session", getSessionState()}};
+}
+
+json StudioEngine::deleteNotes(const std::string& clipId, const std::vector<std::string>& noteIds,
+                               const std::string& actor) {
+    te::AudioTrack* track = nullptr;
+    auto* mc = dynamic_cast<te::MidiClip*>(findClipById(clipId, &track));
+    if (!mc) return {{"ok", false}, {"error", "MIDI clip not found: " + clipId}};
+
+    auto beforeState = getSessionState();
+    auto beforeXml = exportEditXml();
+    auto beforeMeta = meta_.toJson();
+
+    std::unordered_set<std::string> toRemove(noteIds.begin(), noteIds.end());
+    auto& seq = mc->getSequence();
+    std::vector<te::MidiNote*> matches;
+    for (auto* n : seq.getNotes()) {
+        if (toRemove.count(ensureNoteId(*n))) matches.push_back(n);
+    }
+    for (auto* n : matches) {
+        seq.removeNote(*n, nullptr);
+    }
+
+    finalizeMutation(actor, "Remove " + std::to_string(matches.size()) + " notes",
+                     beforeState, beforeXml, beforeMeta, true);
+    return {{"ok", true}, {"removedCount", matches.size()}, {"session", getSessionState()}};
+}
+
+json StudioEngine::replaceClipNotes(const std::string& clipId, const json& notesArray,
+                                    const std::string& actor) {
+    te::AudioTrack* track = nullptr;
+    auto* mc = dynamic_cast<te::MidiClip*>(findClipById(clipId, &track));
+    if (!mc) return {{"ok", false}, {"error", "MIDI clip not found: " + clipId}};
+
+    auto beforeState = getSessionState();
+    auto beforeXml = exportEditXml();
+    auto beforeMeta = meta_.toJson();
+
+    auto& seq = mc->getSequence();
+    seq.removeAllNotes(nullptr);
+    if (notesArray.is_array()) {
+        for (const auto& n : notesArray) {
+            int pitch = std::clamp(n.value("pitch", 60), 0, 127);
+            double nb = std::max(0.0, n.value("startBeat", 0.0));
+            double nl = std::max(0.05, n.value("lengthBeats", 0.5));
+            int vel = std::clamp(n.value("velocity", 96), 1, 127);
+            if (auto* added = seq.addNote(pitch, te::BeatPosition::fromBeats(nb),
+                                          te::BeatDuration::fromBeats(nl), vel, 0, nullptr)) {
+                ensureNoteId(*added);
+            }
+        }
+    }
+
+    finalizeMutation(actor, "Rewrite notes in \"" + mc->getName().toStdString() + "\"",
+                     beforeState, beforeXml, beforeMeta, true);
+    return {{"ok", true}, {"session", getSessionState()}};
+}
+
+json StudioEngine::quantizeClip(const std::string& clipId, double gridBeats, double strength,
+                                const std::string& actor) {
+    te::AudioTrack* track = nullptr;
+    auto* mc = dynamic_cast<te::MidiClip*>(findClipById(clipId, &track));
+    if (!mc) return {{"ok", false}, {"error", "MIDI clip not found: " + clipId}};
+
+    gridBeats = clampVal(gridBeats, 0.0625, 4.0);
+    strength = clampVal(strength, 0.0, 1.0);
+
+    auto beforeState = getSessionState();
+    auto beforeXml = exportEditXml();
+    auto beforeMeta = meta_.toJson();
+
+    for (auto* n : mc->getSequence().getNotes()) {
+        double sb = n->getStartBeat().inBeats();
+        double snapped = std::round(sb / gridBeats) * gridBeats;
+        double nextBeat = std::max(0.0, sb + (snapped - sb) * strength);
+        n->setStartAndLength(te::BeatPosition::fromBeats(nextBeat), n->getLengthBeats(), nullptr);
+    }
+
+    finalizeMutation(actor, "Quantize \"" + mc->getName().toStdString() + "\"",
+                     beforeState, beforeXml, beforeMeta, true);
+    return {{"ok", true}, {"session", getSessionState()}};
+}
+
+json StudioEngine::humanizeClip(const std::string& clipId, double timingBeats, int velocityRange,
+                                const std::string& actor) {
+    te::AudioTrack* track = nullptr;
+    auto* mc = dynamic_cast<te::MidiClip*>(findClipById(clipId, &track));
+    if (!mc) return {{"ok", false}, {"error", "MIDI clip not found: " + clipId}};
+
+    timingBeats = clampVal(timingBeats, 0.0, 0.12);
+    velocityRange = std::clamp(velocityRange, 0, 35);
+
+    auto beforeState = getSessionState();
+    auto beforeXml = exportEditXml();
+    auto beforeMeta = meta_.toJson();
+
+    std::mt19937 rng(static_cast<unsigned int>(revision_ * 2654435761u));
+    std::uniform_real_distribution<double> tDist(-timingBeats, timingBeats);
+    std::uniform_int_distribution<int> vDist(-velocityRange, velocityRange);
+
+    for (auto* n : mc->getSequence().getNotes()) {
+        double nextStart = std::max(0.0, n->getStartBeat().inBeats() + tDist(rng));
+        int nextVel = std::clamp(n->getVelocity() + vDist(rng), 20, 127);
+        n->setStartAndLength(te::BeatPosition::fromBeats(nextStart), n->getLengthBeats(), nullptr);
+        n->setVelocity(nextVel, nullptr);
+    }
+
+    finalizeMutation(actor, "Humanize \"" + mc->getName().toStdString() + "\"",
+                     beforeState, beforeXml, beforeMeta, true);
+    return {{"ok", true}, {"session", getSessionState()}};
+}
+
+json StudioEngine::transposeClip(const std::string& clipId, int semitones,
+                                 const std::string& actor) {
+    te::AudioTrack* track = nullptr;
+    auto* mc = dynamic_cast<te::MidiClip*>(findClipById(clipId, &track));
+    if (!mc) return {{"ok", false}, {"error", "MIDI clip not found: " + clipId}};
+
+    auto beforeState = getSessionState();
+    auto beforeXml = exportEditXml();
+    auto beforeMeta = meta_.toJson();
+
+    for (auto* n : mc->getSequence().getNotes()) {
+        int nextPitch = std::clamp(n->getNoteNumber() + semitones, 0, 127);
+        n->setNoteNumber(nextPitch, nullptr);
+    }
+
+    std::string sign = semitones >= 0 ? "+" : "";
+    finalizeMutation(actor, "Transpose \"" + mc->getName().toStdString() + "\" (" + sign + std::to_string(semitones) + " st)",
+                     beforeState, beforeXml, beforeMeta, true);
+    return {{"ok", true}, {"session", getSessionState()}};
+}
+
+// =============================================================================
+// Plugins & FX
+// =============================================================================
+
+json StudioEngine::addPlugin(const std::string& trackId, const std::string& pluginType,
+                             const std::string& actor) {
+    auto* track = findTrackById(trackId);
+    if (!track) return {{"ok", false}, {"error", "Track not found: " + trackId}};
+
+    auto beforeState = getSessionState();
+    auto beforeXml = exportEditXml();
+    auto beforeMeta = meta_.toJson();
+
+    auto plugin = SynthPresets::addEffectPlugin(*track, pluginType);
+    if (!plugin) {
+        return {{"ok", false}, {"error", "Unsupported plugin type: " + pluginType}};
+    }
+    ensurePluginId(*plugin);
+
+    if (actor != "system") {
+        finalizeMutation(actor, "Add " + plugin->getName().toStdString() + " to \"" + track->getName().toStdString() + "\"",
+                         beforeState, beforeXml, beforeMeta, true);
+    }
+    return {{"ok", true}, {"plugin", serializePlugin(*plugin)}, {"session", getSessionState()}};
+}
+
+json StudioEngine::updatePlugin(const std::string& trackId, const std::string& pluginId,
+                                const json& patch, const std::string& actor) {
+    auto* track = findTrackById(trackId);
+    if (!track) return {{"ok", false}, {"error", "Track not found: " + trackId}};
+    auto* plugin = findPluginById(*track, pluginId);
+    if (!plugin) return {{"ok", false}, {"error", "Plugin not found: " + pluginId}};
+
+    auto beforeState = getSessionState();
+    auto beforeXml = exportEditXml();
+    auto beforeMeta = meta_.toJson();
+
+    if (patch.contains("enabled") && patch["enabled"].is_boolean()) {
+        plugin->setEnabled(patch["enabled"].get<bool>());
+    }
+    if (patch.contains("parameters") && patch["parameters"].is_object()) {
+        for (auto& [paramKey, valJson] : patch["parameters"].items()) {
+            if (!valJson.is_number()) continue;
+            float val = valJson.get<float>();
+            for (auto* p : plugin->getAutomatableParameters()) {
+                if (p && (p->paramID.toStdString() == paramKey || p->getParameterName().toStdString() == paramKey)) {
+                    auto range = p->getValueRange();
+                    p->setParameter(juce::jlimit(range.getStart(), range.getEnd(), val), juce::dontSendNotification);
+                    break;
+                }
+            }
+        }
+    }
+
+    finalizeMutation(actor, "Update " + plugin->getName().toStdString() + " on \"" + track->getName().toStdString() + "\"",
+                     beforeState, beforeXml, beforeMeta, true);
+    return {{"ok", true}, {"plugin", serializePlugin(*plugin)}, {"session", getSessionState()}};
+}
+
+json StudioEngine::removePlugin(const std::string& trackId, const std::string& pluginId,
+                                const std::string& actor) {
+    auto* track = findTrackById(trackId);
+    if (!track) return {{"ok", false}, {"error", "Track not found: " + trackId}};
+    auto* plugin = findPluginById(*track, pluginId);
+    if (!plugin) return {{"ok", false}, {"error", "Plugin not found: " + pluginId}};
+    if (plugin->isSynth()) {
+        return {{"ok", false}, {"error", "Change instrument preset on the track instead of removing the instrument slot"}};
+    }
+
+    auto beforeState = getSessionState();
+    auto beforeXml = exportEditXml();
+    auto beforeMeta = meta_.toJson();
+    std::string pname = plugin->getName().toStdString();
+
+    plugin->deleteFromParent();
+    finalizeMutation(actor, "Remove " + pname, beforeState, beforeXml, beforeMeta, true);
+    return {{"ok", true}, {"session", getSessionState()}};
+}
+
+// =============================================================================
+// Markers
+// =============================================================================
+
+json StudioEngine::addMarker(const std::string& name, double beat, const std::string& color,
+                             const std::string& actor) {
+    auto beforeState = getSessionState();
+    auto beforeXml = exportEditXml();
+    auto beforeMeta = meta_.toJson();
+
+    SessionMeta::MarkerItem m;
+    m.id = genId("mk");
+    m.name = name.empty() ? "Section" : name;
+    m.beat = std::max(0.0, beat);
+    m.color = color.empty() ? "#f59e0b" : color;
+    meta_.markers.push_back(m);
+    std::sort(meta_.markers.begin(), meta_.markers.end(),
+              [](const auto& a, const auto& b) { return a.beat < b.beat; });
+
+    finalizeMutation(actor, "Add marker \"" + m.name + "\"", beforeState, beforeXml, beforeMeta, false);
+    return {{"ok", true}, {"session", getSessionState()}};
+}
+
+json StudioEngine::deleteMarker(const std::string& markerId, const std::string& actor) {
+    auto beforeState = getSessionState();
+    auto beforeXml = exportEditXml();
+    auto beforeMeta = meta_.toJson();
+
+    auto it = std::remove_if(meta_.markers.begin(), meta_.markers.end(),
+                             [&](const auto& m) { return m.id == markerId; });
+    if (it == meta_.markers.end()) {
+        return {{"ok", false}, {"error", "Marker not found"}};
+    }
+    meta_.markers.erase(it, meta_.markers.end());
+    finalizeMutation(actor, "Remove marker", beforeState, beforeXml, beforeMeta, false);
+    return {{"ok", true}, {"session", getSessionState()}};
+}
+
+// =============================================================================
+// Genuine Tracktion Engine Audio Rendering & Waveform Extraction
+// =============================================================================
+
+void StudioEngine::writeSilentWav(const juce::File& destFile, double durationSec) const {
+    const double sr = 44100.0;
+    const int numSamples = std::max(4410, static_cast<int>(sr * std::max(0.5, durationSec)));
+    juce::AudioBuffer<float> buf(2, numSamples);
+    buf.clear();
+
+    destFile.getParentDirectory().createDirectory();
+    if (destFile.existsAsFile()) destFile.deleteFile();
+    juce::WavAudioFormat wavFormat;
+    auto stream = std::unique_ptr<juce::FileOutputStream>(destFile.createOutputStream());
+    if (stream && stream->openedOk()) {
+        if (auto writer = std::unique_ptr<juce::AudioFormatWriter>(
+                wavFormat.createWriterFor(stream.get(), sr, 2, 16, {}, 0))) {
+            stream.release();
+            writer->writeFromAudioSampleBuffer(buf, 0, numSamples);
+        }
+    }
+}
+
+bool StudioEngine::renderEditRangeToFile(const juce::File& destFile, double startBeat, double endBeat,
+                                         const std::vector<std::string>& onlyTrackIds) {
+    if (!edit_) return false;
+    destFile.getParentDirectory().createDirectory();
+    if (destFile.existsAsFile()) destFile.deleteFile();
+
+    double startB = std::max(0.0, startBeat);
+    double endB = (endBeat > startB) ? endBeat : computeSessionLengthBeats();
+    auto startTime = edit_->tempoSequence.toTime(te::BeatPosition::fromBeats(startB));
+    auto endTime = edit_->tempoSequence.toTime(te::BeatPosition::fromBeats(endB));
+    double durationSec = std::max(0.5, (endTime - startTime).inSeconds());
+
+    auto allTracks = te::getAllTracks(*edit_);
+    juce::BigInteger tracksToDo;
+    if (onlyTrackIds.empty()) {
+        for (int i = 0; i < allTracks.size(); ++i) {
+            if (auto* at = dynamic_cast<te::AudioTrack*>(allTracks[i])) {
+                if (!at->isMuted(false)) {
+                    tracksToDo.setBit(i);
+                }
+            }
+        }
+    } else {
+        std::unordered_set<std::string> wanted(onlyTrackIds.begin(), onlyTrackIds.end());
+        for (int i = 0; i < allTracks.size(); ++i) {
+            if (auto* at = dynamic_cast<te::AudioTrack*>(allTracks[i])) {
+                if (wanted.count(ensureTrackId(*at))) {
+                    tracksToDo.setBit(i);
+                }
+            }
+        }
+    }
+
+    // Check if any track is soloed — honor Tracktion solo semantics when rendering all tracks
+    if (onlyTrackIds.empty()) {
+        bool anySolo = false;
+        for (int i = 0; i < allTracks.size(); ++i) {
+            if (auto* at = dynamic_cast<te::AudioTrack*>(allTracks[i])) {
+                if (at->isSolo(false)) { anySolo = true; break; }
+            }
+        }
+        if (anySolo) {
+            tracksToDo.clear();
+            for (int i = 0; i < allTracks.size(); ++i) {
+                if (auto* at = dynamic_cast<te::AudioTrack*>(allTracks[i])) {
+                    if (at->isSolo(false)) tracksToDo.setBit(i);
+                }
+            }
+        }
+    }
+
+    if (tracksToDo.isZero()) {
+        writeSilentWav(destFile, durationSec);
+        return destFile.existsAsFile();
+    }
+
+    te::Renderer::Parameters params(*edit_);
+    params.destFile = destFile;
+    params.audioFormat = engine_->getAudioFileFormatManager().getWavFormat();
+    params.bitDepth = 16;
+    params.sampleRateForAudio = 44100.0;
+    params.blockSizeForAudio = 512;
+    params.time = {startTime, endTime};
+    params.tracksToDo = tracksToDo;
+    params.usePlugins = true;
+    params.useMasterPlugins = true;
+    params.canRenderInMono = false;
+    params.checkNodesForAudio = false;
+
+    auto rendered = te::Renderer::renderToFile("Rendering Amartrack Mix", params);
+    if (!rendered.existsAsFile() || rendered.getSize() < 100) {
+        writeSilentWav(destFile, durationSec);
+    }
+    return destFile.existsAsFile();
+}
+
+juce::File StudioEngine::renderCurrentMix(double startBeat, double endBeat,
+                                          const std::vector<std::string>& onlyTrackIds) {
+    bool isFullDefaultMix = (startBeat <= 0.001 && endBeat < 0.0 && onlyTrackIds.empty());
+    if (isFullDefaultMix && cachedMixAudioRevision_ == audioRevision_ && cachedMixFile_.existsAsFile()) {
+        return cachedMixFile_;
+    }
+
+    juce::File outFile = isFullDefaultMix
+        ? renderCacheDir_.getChildFile("mix_rev_" + std::to_string(audioRevision_) + ".wav")
+        : renderCacheDir_.getChildFile("mix_custom_" + std::to_string(audioRevision_) + ".wav");
+
+    renderEditRangeToFile(outFile, startBeat, endBeat, onlyTrackIds);
+
+    if (isFullDefaultMix) {
+        cachedMixFile_ = outFile;
+        cachedMixAudioRevision_ = audioRevision_;
+    }
+    return outFile;
+}
+
+juce::File StudioEngine::getTransactionAudio(const std::string& txId, bool beforeVersion) {
+    const auto* tx = diffEngine_.findTransaction(txId);
+    if (!tx) return {};
+    std::string path = beforeVersion ? tx->beforeAudioPath : tx->afterAudioPath;
+    if (!path.empty()) {
+        juce::File f(path);
+        if (f.existsAsFile()) return f;
+    }
+
+    // Lazily render on-demand from stored XML snapshot if not yet cached!
+    const std::string& xml = beforeVersion ? tx->beforeEditXml : tx->afterEditXml;
+    if (xml.empty()) return {};
+    auto parsed = juce::XmlDocument::parse(juce::String(xml));
+    if (!parsed) return {};
+    auto tree = juce::ValueTree::fromXml(*parsed);
+    if (!tree.isValid()) return {};
+
+    auto tempEdit = te::loadEditFromState(*engine_, tree);
+    if (!tempEdit) return {};
+
+    // Rehydrate sampler sounds for the temporary edit
+    for (auto* track : te::getAudioTracks(*tempEdit)) {
+        for (auto* p : track->pluginList.getPlugins()) {
+            if (auto* sampler = dynamic_cast<te::SamplerPlugin*>(p)) {
+                if (sampler->getNumSounds() == 0) {
+                    std::string preset = track->state.getProperty(kAmarPreset, "drum_kit_lofi").toString().toStdString();
+                    SynthPresets::loadDrumKitIntoSampler(*sampler, drumKitDir_, preset);
+                }
+            }
+        }
+    }
+
+    juce::File outFile = renderCacheDir_.getChildFile((beforeVersion ? "before_" : "after_") + txId + ".wav");
+    auto endTime = tempEdit->tempoSequence.toTime(te::BeatPosition::fromBeats(computeSessionLengthBeats()));
+    juce::BigInteger tracksToDo;
+    auto allTracks = te::getAllTracks(*tempEdit);
+    for (int i = 0; i < allTracks.size(); ++i) {
+        if (auto* at = dynamic_cast<te::AudioTrack*>(allTracks[i])) {
+            if (!at->isMuted(false)) tracksToDo.setBit(i);
+        }
+    }
+
+    te::Renderer::Parameters params(*tempEdit);
+    params.destFile = outFile;
+    params.audioFormat = engine_->getAudioFileFormatManager().getWavFormat();
+    params.bitDepth = 16;
+    params.sampleRateForAudio = 44100.0;
+    params.blockSizeForAudio = 512;
+    params.time = {te::TimePosition::fromSeconds(0.0), endTime};
+    params.tracksToDo = tracksToDo;
+    params.usePlugins = true;
+    params.useMasterPlugins = true;
+    params.canRenderInMono = false;
+    params.checkNodesForAudio = false;
+
+    te::Renderer::renderToFile("Rendering A/B Snapshot", params);
+    if (!outFile.existsAsFile() || outFile.getSize() < 100) {
+        writeSilentWav(outFile, endTime.inSeconds());
+    }
+
+    if (beforeVersion) diffEngine_.setBeforeAudioPath(txId, outFile.getFullPathName().toStdString());
+    else diffEngine_.setAfterAudioPath(txId, outFile.getFullPathName().toStdString());
+
+    return outFile;
+}
+
+juce::File StudioEngine::renderPreviewNote(const std::string& trackId, int midiPitch, int velocity) {
+    auto* track = findTrackById(trackId);
+    std::string preset = track ? track->state.getProperty(kAmarPreset, "rhodes").toString().toStdString() : "rhodes";
+    std::string ttype = track ? track->state.getProperty(kAmarType, "midi").toString().toStdString() : "midi";
+
+    juce::File outFile = renderCacheDir_.getChildFile("preview_" + preset + "_" + std::to_string(midiPitch) + ".wav");
+    if (outFile.existsAsFile() && outFile.getSize() > 200) {
+        return outFile;
+    }
+
+    // Create tiny ephemeral Tracktion Edit to render the exact instrument sound for this pitch!
+    auto tempEdit = te::createEmptyEdit(*engine_, renderCacheDir_.getChildFile("preview_tmp.tracktionedit"));
+    while (te::getAudioTracks(*tempEdit).size() > 0) {
+        tempEdit->deleteTrack(te::getAudioTracks(*tempEdit).getFirst());
+    }
+    auto t = tempEdit->insertNewAudioTrack(te::TrackInsertPoint::getEndOfTracks(*tempEdit), nullptr);
+    if (ttype == "drums" || preset.rfind("drum_kit", 0) == 0) {
+        auto p = tempEdit->getPluginCache().createNewPlugin(te::SamplerPlugin::xmlTypeName, {});
+        t->pluginList.insertPlugin(p, 0, nullptr);
+        SynthPresets::loadDrumKitIntoSampler(*static_cast<te::SamplerPlugin*>(p.get()), drumKitDir_, preset);
+    } else {
+        auto p = tempEdit->getPluginCache().createNewPlugin(te::FourOscPlugin::xmlTypeName, {});
+        t->pluginList.insertPlugin(p, 0, nullptr);
+        SynthPresets::applyFourOscPreset(*static_cast<te::FourOscPlugin*>(p.get()), preset);
+    }
+
+    auto clip = t->insertMIDIClip("Preview", {te::TimePosition::fromSeconds(0.0), te::TimePosition::fromSeconds(0.9)}, nullptr);
+    clip->getSequence().addNote(std::clamp(midiPitch, 0, 127),
+                                te::BeatPosition::fromBeats(0.02),
+                                te::BeatDuration::fromBeats(0.9),
+                                std::clamp(velocity, 1, 127), 0, nullptr);
+
+    juce::BigInteger bits;
+    auto all = te::getAllTracks(*tempEdit);
+    for (int i = 0; i < all.size(); ++i) {
+        if (dynamic_cast<te::AudioTrack*>(all[i])) bits.setBit(i);
+    }
+
+    te::Renderer::Parameters params(*tempEdit);
+    params.destFile = outFile;
+    params.audioFormat = engine_->getAudioFileFormatManager().getWavFormat();
+    params.sampleRateForAudio = 44100.0;
+    params.bitDepth = 16;
+    params.time = {te::TimePosition::fromSeconds(0.0), te::TimePosition::fromSeconds(0.85)};
+    params.tracksToDo = bits;
+    params.usePlugins = true;
+    params.canRenderInMono = false;
+    params.checkNodesForAudio = false;
+
+    te::Renderer::renderToFile("Note Preview", params);
+    if (!outFile.existsAsFile() || outFile.getSize() < 100) {
+        writeSilentWav(outFile, 0.5);
+    }
+    return outFile;
+}
+
+juce::File StudioEngine::exportMasterWav(const std::string& fileName) {
+    std::string safeName = fileName.empty()
+        ? juce::File::createLegalFileName(juce::String(meta_.name)).toStdString() + ".wav"
+        : fileName;
+    if (safeName.size() < 4 || safeName.substr(safeName.size() - 4) != ".wav") {
+        safeName += ".wav";
+    }
+    juce::File outFile = workspaceDir_.getChildFile("exports").getChildFile(safeName);
+    renderEditRangeToFile(outFile, 0.0, computeSessionLengthBeats());
+    return outFile;
+}
+
+std::vector<float> StudioEngine::extractWaveformPeaks(const juce::File& wavFile, int numBuckets) {
+    std::vector<float> peaks(static_cast<size_t>(std::max(1, numBuckets)), 0.0f);
+    if (!wavFile.existsAsFile()) return peaks;
+
+    juce::AudioFormatManager fm;
+    fm.registerBasicFormats();
+    std::unique_ptr<juce::AudioFormatReader> reader(fm.createReaderFor(wavFile));
+    if (!reader || reader->lengthInSamples <= 0) return peaks;
+
+    const int64_t totalSamples = reader->lengthInSamples;
+    const int64_t bucketSize = std::max<int64_t>(1, totalSamples / numBuckets);
+    const int chCount = std::min(2, static_cast<int>(reader->numChannels));
+    juce::AudioBuffer<float> chunk(chCount, static_cast<int>(std::min<int64_t>(bucketSize, 65536)));
+
+    for (int b = 0; b < numBuckets; ++b) {
+        int64_t startSample = static_cast<int64_t>(b) * bucketSize;
+        if (startSample >= totalSamples) break;
+        int toRead = static_cast<int>(std::min<int64_t>({bucketSize, totalSamples - startSample, static_cast<int64_t>(chunk.getNumSamples())}));
+        if (toRead <= 0) break;
+        reader->read(&chunk, 0, toRead, startSample, true, chCount > 1);
+        float maxAmp = 0.0f;
+        for (int c = 0; c < chCount; ++c) {
+            maxAmp = std::max(maxAmp, chunk.getMagnitude(c, 0, toRead));
+        }
+        peaks[static_cast<size_t>(b)] = std::min(1.0f, maxAmp);
+    }
+    return peaks;
+}
+
+} // namespace amartrack
