@@ -184,6 +184,13 @@ export interface AgentMessage {
   toolCalls?: AgentToolCallLog[];
 }
 
+export interface SavedSessionInfo {
+  name: string;
+  filePath: string;
+  sizeBytes: number;
+  modifiedAt: string;
+}
+
 export const NOTE_NAMES = ['C', 'C#', 'D', 'Eb', 'E', 'F', 'F#', 'G', 'Ab', 'A', 'Bb', 'B'] as const;
 
 export const INSTRUMENT_PRESETS = [

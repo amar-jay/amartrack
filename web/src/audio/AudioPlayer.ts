@@ -1,20 +1,37 @@
 /**
  * Web Audio API playback & metering engine fed by real Tracktion Engine rendered WAVs.
  * Supports:
- * - Zero-glitch mix caching by audioRevision
- * - Instant A/B Auditioning (Before vs. After an Agent Transaction)
- * - Synced playhead loop playback + stereo L/R VU level metering
+ * - Zero-glitch mix caching & request deduplication by audioRevision
+ * - Silent background prefetching for instant (0ms) A/B Audition switching
+ * - Seamless live buffer hot-swap when session edits or A/B toggles occur during playback
+ * - Live loop region updates without interrupting playback
+ * - Synced playhead loop playback + stereo L/R VU level metering with peak hold
  * - Instant Tracktion synth/drum note preview for Piano Roll interaction
  */
 
 export interface MeterLevels {
   left: number;
   right: number;
+  peakLeft: number;
+  peakRight: number;
+}
+
+export interface PlayOptions {
+  url: string;
+  cacheKey: string;
+  startBeat: number;
+  bpm: number;
+  loopEnabled: boolean;
+  loopStartBeat: number;
+  loopEndBeat: number;
+  onBeat: (beat: number) => void;
+  onStop: () => void;
 }
 
 class StudioAudioPlayer {
   private ctx: AudioContext | null = null;
   private source: AudioBufferSourceNode | null = null;
+  private sourceGain: GainNode | null = null;
   private gainNode: GainNode | null = null;
   private splitter: ChannelSplitterNode | null = null;
   private analyserL: AnalyserNode | null = null;
@@ -23,6 +40,7 @@ class StudioAudioPlayer {
   private timeDataR = new Float32Array(256);
 
   private bufferCache = new Map<string, AudioBuffer>();
+  private inFlightLoads = new Map<string, Promise<AudioBuffer>>();
   private previewCache = new Map<string, AudioBuffer>();
 
   private currentBuffer: AudioBuffer | null = null;
@@ -36,10 +54,16 @@ class StudioAudioPlayer {
   private rafId: number | null = null;
   private onBeatCallback: ((beat: number) => void) | null = null;
   private onStopCallback: (() => void) | null = null;
+  private playGeneration = 0;
+
+  // Peak hold state for studio VU metering
+  private peakHoldL = 0;
+  private peakHoldR = 0;
+  private lastMeterTs = 0;
 
   private ensureContext(): AudioContext {
     if (!this.ctx) {
-      const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       this.ctx = new AudioCtx();
       this.gainNode = this.ctx.createGain();
       this.splitter = this.ctx.createChannelSplitter(2);
@@ -63,51 +87,118 @@ class StudioAudioPlayer {
     const ctx = this.ensureContext();
     const cached = this.bufferCache.get(cacheKey);
     if (cached) {
-      this.currentBuffer = cached;
       return cached;
     }
 
-    const res = await fetch(url);
-    if (!res.ok) throw new Error(`Failed to fetch audio (${res.status})`);
-    const arrayBuf = await res.arrayBuffer();
-    const audioBuf = await ctx.decodeAudioData(arrayBuf);
-    this.bufferCache.set(cacheKey, audioBuf);
-    // Keep cache bounded to last 16 renders
-    if (this.bufferCache.size > 16) {
-      const oldestKey = this.bufferCache.keys().next().value;
-      if (oldestKey) this.bufferCache.delete(oldestKey);
+    const existing = this.inFlightLoads.get(cacheKey);
+    if (existing) {
+      return existing;
     }
-    this.currentBuffer = audioBuf;
-    return audioBuf;
+
+    const promise = (async () => {
+      const res = await fetch(url);
+      if (!res.ok) throw new Error(`Failed to fetch audio (${res.status})`);
+      const arrayBuf = await res.arrayBuffer();
+      const audioBuf = await ctx.decodeAudioData(arrayBuf);
+      this.bufferCache.set(cacheKey, audioBuf);
+      // Keep cache bounded to last 24 renders
+      if (this.bufferCache.size > 24) {
+        const oldestKey = this.bufferCache.keys().next().value;
+        if (oldestKey) this.bufferCache.delete(oldestKey);
+      }
+      return audioBuf;
+    })().finally(() => {
+      this.inFlightLoads.delete(cacheKey);
+    });
+
+    this.inFlightLoads.set(cacheKey, promise);
+    return promise;
   }
 
-  async play(options: {
-    url: string;
-    cacheKey: string;
-    startBeat: number;
-    bpm: number;
-    loopEnabled: boolean;
-    loopStartBeat: number;
-    loopEndBeat: number;
-    onBeat: (beat: number) => void;
-    onStop: () => void;
-  }): Promise<void> {
+  /**
+   * Silently prefetch a rendered WAV into the Web Audio decode cache
+   * so A/B auditioning switches with zero latency.
+   */
+  prefetch(url: string, cacheKey: string): void {
+    if (this.bufferCache.has(cacheKey) || this.inFlightLoads.has(cacheKey)) return;
+    // Only prefetch if AudioContext already exists or can be initialized cleanly
+    try {
+      this.loadUrl(url, cacheKey).catch(() => {});
+    } catch {
+      // Ignore autoplay restrictions before user gesture
+    }
+  }
+
+  isCached(cacheKey: string): boolean {
+    return this.bufferCache.has(cacheKey);
+  }
+
+  async play(options: PlayOptions): Promise<void> {
+    const gen = ++this.playGeneration;
     const ctx = this.ensureContext();
     const buffer = await this.loadUrl(options.url, options.cacheKey);
+    if (gen !== this.playGeneration) return; // superseded by a newer play/stop call
 
-    this.stopInternal(false);
+    this.startFromBuffer(ctx, buffer, options);
+  }
 
+  /**
+   * Seamlessly hot-swap the active audio buffer while preserving beat continuity
+   * and using a brief 12ms gain crossfade to eliminate clicks.
+   */
+  async hotSwap(options: PlayOptions): Promise<void> {
+    if (!this.isPlayingState) return;
+    const gen = ++this.playGeneration;
+    const ctx = this.ensureContext();
+    const buffer = await this.loadUrl(options.url, options.cacheKey);
+    if (gen !== this.playGeneration || !this.isPlayingState) return;
+
+    const currentBeat = this.getCurrentBeat();
+    this.startFromBuffer(ctx, buffer, { ...options, startBeat: currentBeat });
+  }
+
+  private startFromBuffer(ctx: AudioContext, buffer: AudioBuffer, options: PlayOptions): void {
+    const now = ctx.currentTime;
+    const prevSource = this.source;
+    const prevGain = this.sourceGain;
+
+    // Gentle 12ms fade-out on previous source to avoid clicks during A/B swap
+    if (prevSource && prevGain) {
+      try {
+        prevSource.onended = null;
+        prevGain.gain.cancelScheduledValues(now);
+        prevGain.gain.setValueAtTime(prevGain.gain.value, now);
+        prevGain.gain.linearRampToValueAtTime(0, now + 0.012);
+        prevSource.stop(now + 0.015);
+      } catch {
+        try {
+          prevSource.stop();
+        } catch {
+          // already stopped
+        }
+      }
+    }
+
+    this.currentBuffer = buffer;
     this.bpm = Math.max(40, options.bpm);
     const secPerBeat = 60 / this.bpm;
     this.loopEnabled = options.loopEnabled;
     this.loopStartSec = Math.max(0, options.loopStartBeat * secPerBeat);
-    this.loopEndSec = Math.min(buffer.duration, Math.max(this.loopStartSec + 0.5, options.loopEndBeat * secPerBeat));
+    this.loopEndSec = Math.min(
+      buffer.duration,
+      Math.max(this.loopStartSec + 0.25, options.loopEndBeat * secPerBeat)
+    );
     this.onBeatCallback = options.onBeat;
     this.onStopCallback = options.onStop;
 
     let offsetSec = Math.max(0, options.startBeat * secPerBeat);
-    if (this.loopEnabled && offsetSec >= this.loopEndSec) {
-      offsetSec = this.loopStartSec;
+    if (this.loopEnabled && this.loopEndSec > this.loopStartSec + 0.2) {
+      if (offsetSec >= this.loopEndSec || offsetSec < this.loopStartSec) {
+        offsetSec =
+          offsetSec >= this.loopEndSec
+            ? this.loopStartSec + ((offsetSec - this.loopStartSec) % (this.loopEndSec - this.loopStartSec))
+            : this.loopStartSec;
+      }
     } else if (offsetSec >= buffer.duration) {
       offsetSec = 0;
     }
@@ -119,10 +210,17 @@ class StudioAudioPlayer {
       src.loopStart = this.loopStartSec;
       src.loopEnd = this.loopEndSec;
     }
-    src.connect(this.gainNode!);
+
+    const fadeGain = ctx.createGain();
+    fadeGain.gain.setValueAtTime(0.001, now);
+    fadeGain.gain.linearRampToValueAtTime(1.0, now + 0.012);
+
+    src.connect(fadeGain);
+    fadeGain.connect(this.gainNode!);
 
     this.source = src;
-    this.startedAtCtxTime = ctx.currentTime;
+    this.sourceGain = fadeGain;
+    this.startedAtCtxTime = now;
     this.startedAtOffsetSec = offsetSec;
     this.isPlayingState = true;
 
@@ -134,11 +232,33 @@ class StudioAudioPlayer {
       }
     };
 
-    src.start(0, offsetSec);
+    src.start(now, offsetSec);
     this.startRaf();
   }
 
+  /**
+   * Update loop bounds live without restarting audio playback.
+   */
+  updateLoop(enabled: boolean, startBeat: number, endBeat: number, bpm?: number): void {
+    if (bpm && bpm >= 40) this.bpm = bpm;
+    const secPerBeat = 60 / this.bpm;
+    const maxDur = this.currentBuffer ? this.currentBuffer.duration : 600;
+    this.loopEnabled = enabled;
+    this.loopStartSec = Math.max(0, startBeat * secPerBeat);
+    this.loopEndSec = Math.min(maxDur, Math.max(this.loopStartSec + 0.25, endBeat * secPerBeat));
+
+    if (this.source && this.isPlayingState) {
+      const canLoop = this.loopEnabled && this.loopEndSec > this.loopStartSec + 0.2;
+      this.source.loop = canLoop;
+      if (canLoop) {
+        this.source.loopStart = this.loopStartSec;
+        this.source.loopEnd = this.loopEndSec;
+      }
+    }
+  }
+
   stop(): void {
+    this.playGeneration++;
     this.stopInternal(true);
   }
 
@@ -153,6 +273,14 @@ class StudioAudioPlayer {
         // already stopped
       }
       this.source = null;
+    }
+    if (this.sourceGain) {
+      try {
+        this.sourceGain.disconnect();
+      } catch {
+        // ignore
+      }
+      this.sourceGain = null;
     }
     const wasPlaying = this.isPlayingState;
     this.isPlayingState = false;
@@ -183,8 +311,14 @@ class StudioAudioPlayer {
   }
 
   getMeterLevels(): MeterLevels {
+    const now = performance.now();
+    const dt = Math.min(0.1, Math.max(0.001, (now - this.lastMeterTs) / 1000));
+    this.lastMeterTs = now;
+
     if (!this.isPlayingState || !this.analyserL || !this.analyserR) {
-      return { left: 0, right: 0 };
+      this.peakHoldL = Math.max(0, this.peakHoldL - dt * 1.4);
+      this.peakHoldR = Math.max(0, this.peakHoldR - dt * 1.4);
+      return { left: 0, right: 0, peakLeft: this.peakHoldL, peakRight: this.peakHoldR };
     }
     this.analyserL.getFloatTimeDomainData(this.timeDataL);
     this.analyserR.getFloatTimeDomainData(this.timeDataR);
@@ -195,10 +329,13 @@ class StudioAudioPlayer {
       peakL = Math.max(peakL, Math.abs(this.timeDataL[i]));
       peakR = Math.max(peakR, Math.abs(this.timeDataR[i]));
     }
-    return {
-      left: Math.min(1, Math.pow(peakL, 0.72)),
-      right: Math.min(1, Math.pow(peakR, 0.72)),
-    };
+    const left = Math.min(1, Math.pow(peakL, 0.72));
+    const right = Math.min(1, Math.pow(peakR, 0.72));
+
+    this.peakHoldL = left >= this.peakHoldL ? left : Math.max(left, this.peakHoldL - dt * 0.45);
+    this.peakHoldR = right >= this.peakHoldR ? right : Math.max(right, this.peakHoldR - dt * 0.45);
+
+    return { left, right, peakLeft: this.peakHoldL, peakRight: this.peakHoldR };
   }
 
   async previewNote(trackId: string, pitch: number, velocity = 100): Promise<void> {
@@ -212,6 +349,10 @@ class StudioAudioPlayer {
         if (!res.ok) return;
         buf = await ctx.decodeAudioData(await res.arrayBuffer());
         this.previewCache.set(key, buf);
+        if (this.previewCache.size > 96) {
+          const oldest = this.previewCache.keys().next().value;
+          if (oldest) this.previewCache.delete(oldest);
+        }
       }
       const src = ctx.createBufferSource();
       src.buffer = buf;
@@ -219,6 +360,18 @@ class StudioAudioPlayer {
       src.start(0);
     } catch {
       // Non-fatal preview error
+    }
+  }
+
+  invalidatePreviewCache(trackId?: string): void {
+    if (!trackId) {
+      this.previewCache.clear();
+      return;
+    }
+    for (const key of Array.from(this.previewCache.keys())) {
+      if (key.startsWith(`${trackId}:`)) {
+        this.previewCache.delete(key);
+      }
     }
   }
 

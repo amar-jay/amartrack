@@ -1,0 +1,23 @@
+services:
+  amartrack:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: amartrack-studio:latest
+    container_name: amartrack-studio
+    restart: unless-stopped
+    init: true
+    ports:
+      - "127.0.0.1:48090:48090"
+      - "127.0.0.1:48080:48080"
+    environment:
+      AMARTRACK_SERVER_HOST: "0.0.0.0"
+      AMARTRACK_SERVER_PORT: "48090"
+      AMARTRACK_ENGINE_HOST: "0.0.0.0"
+      AMARTRACK_ENGINE_PORT: "48080"
+      AMARTRACK_WORKSPACE: "/app/.amartrack"
+      ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+      GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
+    volumes:
+      - ./.amartrack:/app/.amartrack

@@ -4,6 +4,18 @@
 
 ---
 
+## Agent interface
+
+The development priority is the agent working environment: detailed session inspection,
+precise edits to existing material, scriptable operations, and reviewable results.
+Use the [CLI and JavaScript SDK](docs/agent-cli.md) for direct access to the running
+engine. JavaScript provides loops, conditions, and reusable editing functions without
+introducing a separate music language. MCP remains available as an integration.
+
+Snapshot revert now refuses transactions with subsequent edits. Scripts currently
+require exclusive session access; transaction grouping does not provide isolation
+from simultaneous UI or other agent writes.
+
 ## Highlights
 
 - **Genuine Tracktion Engine v3.2.0 Core (`engine/`)**

@@ -14,9 +14,11 @@ import {
   Copy,
   Terminal,
   Wand2,
+  Repeat,
 } from 'lucide-react';
 import { useStudioStore } from '../store/studioStore';
 import { TransactionRecord } from '../types';
+import { MarkdownText } from './MarkdownText';
 
 const QUICK_PROMPTS = [
   'Add a soulful glass bell counter-melody',
@@ -34,6 +36,7 @@ const DiffCard: React.FC<{
   isPlaying: boolean;
   onSelectReview: () => void;
   onAudition: (mode: 'before' | 'after') => void;
+  onLoopPassage: () => void;
   onKeep: () => void;
   onRevert: () => void;
   onInspectClip: (clipId: string) => void;
@@ -44,6 +47,7 @@ const DiffCard: React.FC<{
   isPlaying,
   onSelectReview,
   onAudition,
+  onLoopPassage,
   onKeep,
   onRevert,
   onInspectClip,
@@ -66,7 +70,7 @@ const DiffCard: React.FC<{
             setExpanded((v) => !v);
             onSelectReview();
           }}
-          className="text-left flex items-start gap-1.5 min-w-0"
+          className="text-left flex items-start gap-1.5 min-w-0 flex-1"
         >
           {expanded ? (
             <ChevronDown className="w-3.5 h-3.5 text-studio-muted mt-0.5 shrink-0" />
@@ -146,9 +150,24 @@ const DiffCard: React.FC<{
             <button
               key={c.clipId}
               onClick={() => onInspectClip(c.clipId)}
-              className="block text-left text-violet-300 hover:underline"
+              className="block text-left text-violet-300 hover:underline space-x-1"
             >
-              ~ Clip <strong>{c.name}</strong> ({c.trackName}): {c.changes.join(', ')}
+              <span>
+                ~ Clip <strong>{c.name}</strong> ({c.trackName}): {c.changes.join(', ')}
+              </span>
+              {(c.notesAdded.length > 0 || c.notesRemoved.length > 0 || c.notesModified.length > 0) && (
+                <span className="inline-flex items-center gap-1 font-mono text-[9px] ml-1">
+                  {c.notesAdded.length > 0 && (
+                    <span className="text-emerald-300">+{c.notesAdded.length}</span>
+                  )}
+                  {c.notesModified.length > 0 && (
+                    <span className="text-violet-300">~{c.notesModified.length}</span>
+                  )}
+                  {c.notesRemoved.length > 0 && (
+                    <span className="text-rose-300">-{c.notesRemoved.length}</span>
+                  )}
+                </span>
+              )}
             </button>
           ))}
           {d.pluginsChanged.map((p, idx) => (
@@ -159,12 +178,12 @@ const DiffCard: React.FC<{
         </div>
       )}
 
-      {/* A/B Audition + Keep / Revert Actions */}
-      <div className="flex items-center justify-between gap-1.5 pt-2 border-t border-studio-border/60">
+      {/* A/B Audition + Passage Loop + Keep / Revert Actions */}
+      <div className="flex items-center justify-between gap-1.5 pt-2 border-t border-studio-border/60 flex-wrap">
         <div className="flex items-center gap-1">
           <button
             onClick={() => onAudition('before')}
-            title="Audition session BEFORE this change"
+            title="Audition session BEFORE this change (Key: A)"
             className={`flex items-center gap-1 px-2 py-1 rounded text-[10px] font-semibold border transition ${
               isActiveReview && auditionMode === 'before' && isPlaying
                 ? 'bg-rose-500 text-white border-rose-400'
@@ -176,7 +195,7 @@ const DiffCard: React.FC<{
           </button>
           <button
             onClick={() => onAudition('after')}
-            title="Audition session AFTER this change"
+            title="Audition session AFTER this change (Key: B)"
             className={`flex items-center gap-1 px-2 py-1 rounded text-[10px] font-semibold border transition ${
               isActiveReview && auditionMode === 'after' && isPlaying
                 ? 'bg-emerald-500 text-studio-bg border-emerald-400'
@@ -185,6 +204,13 @@ const DiffCard: React.FC<{
           >
             <Volume2 className="w-3 h-3" />
             <span>B: After</span>
+          </button>
+          <button
+            onClick={onLoopPassage}
+            title="Set loop brace tightly around the bars changed by this edit"
+            className="p-1 rounded border bg-studio-bg border-studio-border text-studio-muted hover:text-amber-300 hover:border-amber-500/40 transition"
+          >
+            <Repeat className="w-3 h-3" />
           </button>
           <button
             onClick={onSelectReview}
@@ -237,6 +263,7 @@ export const AgentStudioPanel: React.FC = () => {
     sendAgentPrompt,
     setActiveReviewTx,
     setAuditionMode,
+    loopTransactionRange,
     togglePlay,
     acceptTransaction,
     revertTransaction,
@@ -279,8 +306,13 @@ export const AgentStudioPanel: React.FC = () => {
     }
   };
 
+  const handleLoopPassage = async (txId: string) => {
+    await loopTransactionRange(txId);
+    await handleAuditionTx(txId, 'after');
+  };
+
   return (
-    <aside className="w-[370px] shrink-0 bg-studio-surface border-l border-studio-border flex flex-col min-h-0">
+    <aside className="w-[376px] shrink-0 bg-studio-surface border-l border-studio-border flex flex-col min-h-0">
       {/* Tabs */}
       <div className="h-10 shrink-0 border-b border-studio-border grid grid-cols-3 text-xs font-medium bg-studio-bg/60">
         <button
@@ -339,13 +371,13 @@ export const AgentStudioPanel: React.FC = () => {
                   className={`flex flex-col gap-1.5 ${m.role === 'user' ? 'items-end' : 'items-start'}`}
                 >
                   <div
-                    className={`max-w-[92%] rounded-xl px-3 py-2 text-xs leading-relaxed whitespace-pre-wrap ${
+                    className={`max-w-[92%] rounded-xl px-3 py-2 text-xs leading-relaxed ${
                       m.role === 'user'
-                        ? 'bg-amber-500/20 border border-amber-500/40 text-amber-100'
+                        ? 'bg-amber-500/20 border border-amber-500/40 text-amber-100 whitespace-pre-wrap'
                         : 'bg-studio-panel border border-studio-border text-studio-text'
                     }`}
                   >
-                    {m.content}
+                    {m.role === 'assistant' ? <MarkdownText content={m.content} /> : m.content}
 
                     {m.toolCalls && m.toolCalls.length > 0 && (
                       <details className="mt-2 pt-2 border-t border-studio-border/60 text-[10px] text-studio-muted">
@@ -365,7 +397,7 @@ export const AgentStudioPanel: React.FC = () => {
 
                   {/* Inline Quick A/B & Keep/Revert Card inside Chat! */}
                   {linkedTx && (
-                    <div className="w-[95%]">
+                    <div className="w-[96%]">
                       <DiffCard
                         tx={linkedTx}
                         isActiveReview={activeReviewTxId === linkedTx.id}
@@ -373,6 +405,7 @@ export const AgentStudioPanel: React.FC = () => {
                         isPlaying={isPlaying}
                         onSelectReview={() => setActiveReviewTx(linkedTx.id)}
                         onAudition={(mode) => handleAuditionTx(linkedTx.id, mode)}
+                        onLoopPassage={() => handleLoopPassage(linkedTx.id)}
                         onKeep={() => acceptTransaction(linkedTx.id)}
                         onRevert={() => revertTransaction(linkedTx.id)}
                         onInspectClip={(cid) => {
@@ -446,7 +479,7 @@ export const AgentStudioPanel: React.FC = () => {
               <History className="w-7 h-7 mx-auto text-studio-dim" />
               <p>No recorded session changes yet.</p>
               <p className="text-[11px] text-studio-dim">
-                Ask the Co-Producer to make an edit (or tweak tracks yourself) to see semantic diffs, A/B auditioning, and instant revert points here.
+                Ask the Co-Producer to make an edit (or connect Claude Code / Codex via MCP) to see semantic diffs, passage A/B auditioning, and instant revert points here.
               </p>
             </div>
           ) : (
@@ -459,6 +492,7 @@ export const AgentStudioPanel: React.FC = () => {
                 isPlaying={isPlaying}
                 onSelectReview={() => setActiveReviewTx(tx.id)}
                 onAudition={(mode) => handleAuditionTx(tx.id, mode)}
+                onLoopPassage={() => handleLoopPassage(tx.id)}
                 onKeep={() => acceptTransaction(tx.id)}
                 onRevert={() => revertTransaction(tx.id)}
                 onInspectClip={(cid) => {
@@ -484,7 +518,7 @@ export const AgentStudioPanel: React.FC = () => {
               <label className="text-[11px] text-studio-muted">Provider</label>
               <select
                 value={provider}
-                onChange={(e) => setProvider(e.target.value as any)}
+                onChange={(e) => setProvider(e.target.value as typeof provider)}
                 className="w-full px-2.5 py-1.5 rounded-lg bg-studio-bg border border-studio-border text-studio-text outline-none"
               >
                 <option value="local">Built-in Music Composer (Zero-Config)</option>

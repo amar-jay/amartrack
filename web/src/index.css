@@ -56,9 +56,25 @@ input[type='range'].studio-slider::-webkit-slider-thumb {
   border: 2px solid #0c0e12;
   cursor: pointer;
   box-shadow: 0 0 8px rgba(245, 158, 11, 0.45);
+  transition: transform 100ms ease, background-color 100ms ease;
 }
 
 input[type='range'].studio-slider::-webkit-slider-thumb:hover {
   background: #fbbf24;
-  transform: scale(1.1);
+  transform: scale(1.12);
+}
+
+input[type='range'].studio-slider::-moz-range-thumb {
+  width: 12px;
+  height: 12px;
+  border-radius: 999px;
+  background: #f59e0b;
+  border: 2px solid #0c0e12;
+  cursor: pointer;
+  box-shadow: 0 0 8px rgba(245, 158, 11, 0.45);
+}
+
+/* Subtle metallic console sheen for studio headers */
+.studio-panel-gloss {
+  background: linear-gradient(180deg, rgba(31, 37, 50, 0.72) 0%, rgba(19, 22, 29, 0.95) 100%);
 }

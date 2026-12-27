@@ -67,6 +67,9 @@ endif()
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU")
     target_compile_options(amartrack-engine PRIVATE -Wno-unknown-pragmas -Wno-unused-parameter)
+    if(CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 15)
+        target_compile_options(amartrack-engine PRIVATE -Wno-template-body)
+    endif()
 endif()
 
 add_test(NAME amartrack_engine_tests COMMAND amartrack-engine --test)

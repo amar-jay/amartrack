@@ -1,13 +1,17 @@
-import React, { useMemo, useRef } from 'react';
-import { AudioWaveform, Scissors, Upload, Sparkles } from 'lucide-react';
+import React, { useMemo, useRef, useState } from 'react';
+import { AudioWaveform, Scissors, Upload, Sparkles, RotateCcw } from 'lucide-react';
 import { useStudioStore } from '../store/studioStore';
 import { Clip, Track } from '../types';
+import { StudioSlider } from './StudioSlider';
 
 export const AudioClipEditor: React.FC = () => {
   const {
     session,
     selectedClipId,
     selectedTrackId,
+    playheadBeat,
+    selectClip,
+    seekBeat,
     updateClip,
     splitClipAtPlayhead,
     generateAudioClip,
@@ -15,20 +19,38 @@ export const AudioClipEditor: React.FC = () => {
     addTrack,
   } = useStudioStore();
   const fileRef = useRef<HTMLInputElement | null>(null);
+  const [drafts, setDrafts] = useState<{
+    gainDb?: number;
+    fadeInBeats?: number;
+    fadeOutBeats?: number;
+    pitchSemitones?: number;
+    speedRatio?: number;
+  }>({});
+
+  const allAudioClips = useMemo(() => {
+    if (!session) return [] as Array<{ track: Track; clip: Clip }>;
+    const list: Array<{ track: Track; clip: Clip }> = [];
+    for (const t of session.tracks) {
+      for (const c of t.clips) {
+        if (c.type === 'audio') list.push({ track: t, clip: c });
+      }
+    }
+    return list;
+  }, [session]);
 
   const { track, clip } = useMemo(() => {
     if (!session) return { track: null as Track | null, clip: null as Clip | null };
-    for (const t of session.tracks) {
-      for (const c of t.clips) {
-        if (c.id === selectedClipId && c.type === 'audio') return { track: t, clip: c };
-      }
-    }
+    const exact = allAudioClips.find((item) => item.clip.id === selectedClipId);
+    if (exact) return exact;
+    const onSelectedTrack = allAudioClips.find((item) => item.track.id === selectedTrackId);
+    if (onSelectedTrack) return onSelectedTrack;
+    if (allAudioClips.length > 0) return allAudioClips[0];
     const audioTrack =
       session.tracks.find((t) => t.id === selectedTrackId && t.type === 'audio') ||
       session.tracks.find((t) => t.type === 'audio') ||
       null;
-    return { track: audioTrack, clip: audioTrack?.clips[0] || null };
-  }, [session, selectedClipId, selectedTrackId]);
+    return { track: audioTrack, clip: null as Clip | null };
+  }, [session, allAudioClips, selectedClipId, selectedTrackId]);
 
   if (!session) return null;
 
@@ -93,26 +115,65 @@ export const AudioClipEditor: React.FC = () => {
   }
 
   const peaks = clip.peaks || [];
-  const gainDb = clip.gainDb ?? 0;
-  const fadeIn = clip.fadeInBeats ?? 0;
-  const fadeOut = clip.fadeOutBeats ?? 0;
-  const pitchSt = clip.pitchSemitones ?? 0;
-  const speedRatio = clip.speedRatio ?? 1;
+  const gainDb = drafts.gainDb ?? clip.gainDb ?? 0;
+  const fadeIn = drafts.fadeInBeats ?? clip.fadeInBeats ?? 0;
+  const fadeOut = drafts.fadeOutBeats ?? clip.fadeOutBeats ?? 0;
+  const pitchSt = drafts.pitchSemitones ?? clip.pitchSemitones ?? 0;
+  const speedRatio = drafts.speedRatio ?? clip.speedRatio ?? 1;
+
+  const relBeat = playheadBeat - clip.startBeat;
+  const playheadPct =
+    relBeat >= 0 && relBeat <= clip.lengthBeats ? (relBeat / Math.max(0.1, clip.lengthBeats)) * 100 : null;
+  const fadeInX = (fadeIn / Math.max(1, clip.lengthBeats)) * 160;
+  const fadeOutX = 160 - (fadeOut / Math.max(1, clip.lengthBeats)) * 160;
+
+  const handleWaveformClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const norm = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    seekBeat(clip.startBeat + norm * clip.lengthBeats);
+  };
+
+  const resetDsp = () => {
+    setDrafts({});
+    updateClip(clip.id, {
+      gainDb: 0,
+      fadeInBeats: 0,
+      fadeOutBeats: 0,
+      pitchSemitones: 0,
+      speedRatio: 1,
+    });
+  };
 
   return (
-    <div className="h-full flex flex-col bg-studio-bg">
-      <div className="h-9 shrink-0 px-3 bg-studio-surface border-b border-studio-border flex items-center justify-between text-xs">
-        <div className="flex items-center gap-2">
-          <AudioWaveform className="w-3.5 h-3.5 text-emerald-400" />
-          <span className="font-semibold text-studio-text">{track.name}</span>
-          <span className="text-studio-dim">/</span>
-          <span className="text-emerald-300 font-medium">{clip.name}</span>
-          <span className="text-[10px] font-mono text-studio-muted">
+    <div className="h-full flex flex-col bg-studio-bg select-none">
+      <div className="h-9 shrink-0 px-3 bg-studio-surface border-b border-studio-border flex items-center justify-between text-xs gap-2">
+        <div className="flex items-center gap-2 min-w-0">
+          <AudioWaveform className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+          {allAudioClips.length > 1 ? (
+            <select
+              value={clip.id}
+              onChange={(e) => selectClip(e.target.value, false)}
+              className="bg-studio-panel border border-studio-border rounded px-2 py-0.5 text-xs text-emerald-300 font-medium outline-none"
+            >
+              {allAudioClips.map(({ track: t, clip: c }) => (
+                <option key={c.id} value={c.id} className="bg-studio-panel text-studio-text">
+                  {t.name} / {c.name}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <>
+              <span className="font-semibold text-studio-text truncate">{track.name}</span>
+              <span className="text-studio-dim">/</span>
+              <span className="text-emerald-300 font-medium truncate">{clip.name}</span>
+            </>
+          )}
+          <span className="text-[10px] font-mono text-studio-muted bg-studio-panel px-1.5 py-0.5 rounded shrink-0">
             {clip.lengthBeats.toFixed(1)} beats
           </span>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 shrink-0">
           <button
             onClick={() => splitClipAtPlayhead(clip.id)}
             className="flex items-center gap-1 px-2 py-1 rounded bg-studio-panel hover:bg-studio-elevated border border-studio-border text-studio-text"
@@ -129,15 +190,18 @@ export const AudioClipEditor: React.FC = () => {
       </div>
 
       <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-4 p-4 overflow-auto">
-        {/* Waveform Display with Fade Envelopes */}
+        {/* Waveform Display with Fade Envelopes + Interactive Playhead */}
         <div className="lg:col-span-8 rounded-xl bg-studio-surface border border-studio-border p-3 flex flex-col justify-between">
           <div className="flex items-center justify-between text-[11px] text-studio-muted mb-2">
-            <span>Tracktion WaveAudioClip Waveform</span>
+            <span>Tracktion WaveAudioClip Waveform · Click to seek</span>
             <span className="font-mono text-studio-dim truncate max-w-[260px]">
               {clip.sourceFile?.split('/').pop()}
             </span>
           </div>
-          <div className="relative flex-1 min-h-[120px] rounded-lg bg-studio-bg border border-studio-border overflow-hidden">
+          <div
+            onClick={handleWaveformClick}
+            className="relative flex-1 min-h-[120px] rounded-lg bg-studio-bg border border-studio-border overflow-hidden cursor-pointer"
+          >
             <svg viewBox="0 0 160 100" preserveAspectRatio="none" className="w-full h-full">
               <line x1="0" y1="50" x2="160" y2="50" stroke="#272e3e" strokeWidth="0.6" />
               {peaks.map((amp, i) => {
@@ -157,41 +221,58 @@ export const AudioClipEditor: React.FC = () => {
               })}
               {/* Fade-In Envelope Overlay */}
               {fadeIn > 0 && (
-                <polygon
-                  points={`0,0 ${(fadeIn / Math.max(1, clip.lengthBeats)) * 160},0 0,100`}
-                  fill="#0c0e12"
-                  fillOpacity={0.65}
-                />
+                <>
+                  <polygon points={`0,0 ${fadeInX},0 0,100`} fill="#0c0e12" fillOpacity={0.62} />
+                  <line x1="0" y1="100" x2={fadeInX} y2="0" stroke="#fbbf24" strokeWidth="0.9" />
+                </>
               )}
               {/* Fade-Out Envelope Overlay */}
               {fadeOut > 0 && (
-                <polygon
-                  points={`160,0 ${160 - (fadeOut / Math.max(1, clip.lengthBeats)) * 160},0 160,100`}
-                  fill="#0c0e12"
-                  fillOpacity={0.65}
-                />
+                <>
+                  <polygon points={`160,0 ${fadeOutX},0 160,100`} fill="#0c0e12" fillOpacity={0.62} />
+                  <line x1={fadeOutX} y1="0" x2="160" y2="100" stroke="#fbbf24" strokeWidth="0.9" />
+                </>
               )}
             </svg>
+
+            {playheadPct !== null && (
+              <div
+                style={{ left: `${playheadPct}%` }}
+                className="pointer-events-none absolute top-0 bottom-0 w-[2px] bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.9)]"
+              />
+            )}
           </div>
         </div>
 
         {/* Audio DSP Parameters */}
         <div className="lg:col-span-4 rounded-xl bg-studio-surface border border-studio-border p-3 space-y-3">
-          <div className="text-xs font-semibold text-studio-text">Clip Audio Controls</div>
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-semibold text-studio-text">Clip Audio Controls</span>
+            <button
+              onClick={resetDsp}
+              title="Reset Gain, Fades, Pitch & Speed to unity"
+              className="flex items-center gap-1 text-[10px] text-studio-muted hover:text-amber-300 transition"
+            >
+              <RotateCcw className="w-3 h-3" /> Reset
+            </button>
+          </div>
 
           <div className="space-y-1">
             <div className="flex justify-between text-[11px]">
               <span className="text-studio-muted">Clip Gain</span>
               <span className="font-mono text-amber-300">{gainDb.toFixed(1)} dB</span>
             </div>
-            <input
-              type="range"
+            <StudioSlider
               min={-36}
               max={12}
               step={0.5}
-              value={gainDb}
-              onChange={(e) => updateClip(clip.id, { gainDb: Number(e.target.value) })}
-              className="studio-slider w-full"
+              value={clip.gainDb ?? 0}
+              defaultValue={0}
+              onDraftChange={(v) => setDrafts((d) => ({ ...d, gainDb: v }))}
+              onCommit={(v) => {
+                setDrafts((d) => ({ ...d, gainDb: undefined }));
+                updateClip(clip.id, { gainDb: v });
+              }}
             />
           </div>
 
@@ -201,14 +282,17 @@ export const AudioClipEditor: React.FC = () => {
                 <span className="text-studio-muted">Fade In</span>
                 <span className="font-mono text-cyan-300">{fadeIn.toFixed(2)} b</span>
               </div>
-              <input
-                type="range"
+              <StudioSlider
                 min={0}
                 max={Math.max(1, clip.lengthBeats / 2)}
                 step={0.25}
-                value={fadeIn}
-                onChange={(e) => updateClip(clip.id, { fadeInBeats: Number(e.target.value) })}
-                className="studio-slider w-full"
+                value={clip.fadeInBeats ?? 0}
+                defaultValue={0}
+                onDraftChange={(v) => setDrafts((d) => ({ ...d, fadeInBeats: v }))}
+                onCommit={(v) => {
+                  setDrafts((d) => ({ ...d, fadeInBeats: undefined }));
+                  updateClip(clip.id, { fadeInBeats: v });
+                }}
               />
             </div>
 
@@ -217,14 +301,17 @@ export const AudioClipEditor: React.FC = () => {
                 <span className="text-studio-muted">Fade Out</span>
                 <span className="font-mono text-cyan-300">{fadeOut.toFixed(2)} b</span>
               </div>
-              <input
-                type="range"
+              <StudioSlider
                 min={0}
                 max={Math.max(1, clip.lengthBeats / 2)}
                 step={0.25}
-                value={fadeOut}
-                onChange={(e) => updateClip(clip.id, { fadeOutBeats: Number(e.target.value) })}
-                className="studio-slider w-full"
+                value={clip.fadeOutBeats ?? 0}
+                defaultValue={0}
+                onDraftChange={(v) => setDrafts((d) => ({ ...d, fadeOutBeats: v }))}
+                onCommit={(v) => {
+                  setDrafts((d) => ({ ...d, fadeOutBeats: undefined }));
+                  updateClip(clip.id, { fadeOutBeats: v });
+                }}
               />
             </div>
           </div>
@@ -237,14 +324,17 @@ export const AudioClipEditor: React.FC = () => {
                   {pitchSt > 0 ? `+${pitchSt}` : pitchSt} st
                 </span>
               </div>
-              <input
-                type="range"
+              <StudioSlider
                 min={-12}
                 max={12}
                 step={1}
-                value={pitchSt}
-                onChange={(e) => updateClip(clip.id, { pitchSemitones: Number(e.target.value) })}
-                className="studio-slider w-full"
+                value={clip.pitchSemitones ?? 0}
+                defaultValue={0}
+                onDraftChange={(v) => setDrafts((d) => ({ ...d, pitchSemitones: v }))}
+                onCommit={(v) => {
+                  setDrafts((d) => ({ ...d, pitchSemitones: undefined }));
+                  updateClip(clip.id, { pitchSemitones: v });
+                }}
               />
             </div>
 
@@ -253,14 +343,17 @@ export const AudioClipEditor: React.FC = () => {
                 <span className="text-studio-muted">Speed</span>
                 <span className="font-mono text-emerald-300">{speedRatio.toFixed(2)}x</span>
               </div>
-              <input
-                type="range"
+              <StudioSlider
                 min={0.5}
                 max={2.0}
                 step={0.05}
-                value={speedRatio}
-                onChange={(e) => updateClip(clip.id, { speedRatio: Number(e.target.value) })}
-                className="studio-slider w-full"
+                value={clip.speedRatio ?? 1}
+                defaultValue={1}
+                onDraftChange={(v) => setDrafts((d) => ({ ...d, speedRatio: v }))}
+                onCommit={(v) => {
+                  setDrafts((d) => ({ ...d, speedRatio: undefined }));
+                  updateClip(clip.id, { speedRatio: v });
+                }}
               />
             </div>
           </div>

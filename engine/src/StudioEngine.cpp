@@ -12,6 +12,10 @@ namespace amartrack {
 
 namespace {
 
+// Offline rendering runs on the message thread. Use Tracktion's synchronous
+// audio processing so it cannot wait on a proxy timer on that same thread.
+constexpr auto kStudioEditRole = te::Edit::proxiesDisabled;
+
 // Custom headless-safe Tracktion UIBehaviour so Renderer::renderToFile works without GUI dialogs
 class HeadlessUIBehaviour : public te::UIBehaviour {
 public:
@@ -301,6 +305,7 @@ json StudioEngine::serializeClip(te::Clip& clip, const std::string& trackId) con
 
     if (auto* midiClip = dynamic_cast<te::MidiClip*>(&clip)) {
         j["type"] = "midi";
+        j["contentOffsetBeats"] = midiClip->getContentBeatAtTime(pos.getStart()).inBeats();
         json notesArr = json::array();
         auto& seq = midiClip->getSequence();
         for (auto* note : seq.getNotes()) {
@@ -462,7 +467,7 @@ bool StudioEngine::restoreFromSnapshot(const std::string& editXml, const json& m
         edit_->getTransport().stop(false, false);
     }
 
-    edit_ = te::loadEditFromState(*engine_, tree);
+    edit_ = te::loadEditFromState(*engine_, tree, kStudioEditRole);
     if (!edit_) return false;
 
     // Reload SamplerPlugin buffers from disk after XML restore
@@ -519,7 +524,7 @@ void StudioEngine::notifyChange() {
 json StudioEngine::beginTransaction(const std::string& actor, const std::string& title,
                                     const std::string& prompt) {
     if (diffEngine_.hasActiveTransaction()) {
-        commitTransaction();
+        return {{"ok", false}, {"error", "A transaction is already active; commit or abort it before beginning another"}};
     }
     auto beforeState = getSessionState();
     auto beforeXml = exportEditXml();
@@ -597,9 +602,15 @@ json StudioEngine::acceptTransaction(const std::string& txId) {
 }
 
 json StudioEngine::revertTransaction(const std::string& txId) {
+    if (diffEngine_.hasActiveTransaction()) {
+        return {{"ok", false}, {"error", "Cannot revert while a transaction is active"}};
+    }
     const auto* tx = diffEngine_.findTransaction(txId);
     if (!tx) {
         return {{"ok", false}, {"error", "Transaction not found"}};
+    }
+    if (tx->status == "reverted" || tx->revisionAfter != revision_) {
+        return {{"ok", false}, {"error", "Cannot restore this snapshot: session has subsequent edits or transaction was already reverted"}};
     }
     std::string beforeXml = tx->beforeEditXml;
     json beforeMeta = tx->beforeMeta;
@@ -668,7 +679,14 @@ json StudioEngine::newSession(const std::string& name, double tempo,
     }
 
     currentEditFile_ = sessionsDir_.getChildFile(genId("session") + ".tracktionedit");
-    edit_ = te::createEmptyEdit(*engine_, currentEditFile_);
+    auto editId = te::ProjectItemID::createNewID(0);
+    edit_ = te::Edit::createEdit({
+        .engine = *engine_,
+        .editState = te::loadEditFromFile(*engine_, {}, editId),
+        .editProjectItemID = editId,
+        .role = kStudioEditRole,
+        .editFileRetriever = [file = currentEditFile_] { return file; }
+    });
     edit_->ensureNumberOfAudioTracks(0);
     // Remove any default blank tracks so we start clean
     while (te::getAudioTracks(*edit_).size() > 0) {
@@ -900,7 +918,7 @@ json StudioEngine::loadSessionFromFile(const std::string& filePath) {
         return {{"ok", false}, {"error", "File not found: " + filePath}};
     }
 
-    auto loaded = te::loadEditFromFile(*engine_, f);
+    auto loaded = te::loadEditFromFile(*engine_, f, kStudioEditRole);
     if (!loaded) {
         return {{"ok", false}, {"error", "Failed to parse .tracktionedit file"}};
     }
@@ -1919,7 +1937,7 @@ juce::File StudioEngine::getTransactionAudio(const std::string& txId, bool befor
     auto tree = juce::ValueTree::fromXml(*parsed);
     if (!tree.isValid()) return {};
 
-    auto tempEdit = te::loadEditFromState(*engine_, tree);
+    auto tempEdit = te::loadEditFromState(*engine_, tree, kStudioEditRole);
     if (!tempEdit) return {};
 
     // Rehydrate sampler sounds for the temporary edit

@@ -44,6 +44,8 @@ int runAmartrackEngineTests() {
     // 3. Test Agent Transaction + Semantic Diff + MIDI Editing + A/B Audition + Revert!
     auto txBegin = studio.beginTransaction("agent", "Add Synth Lead Melody", "Add a bright lead melody");
     EXPECT(txBegin["ok"].get<bool>(), "beginTransaction should succeed");
+    auto nestedBegin = studio.beginTransaction("agent", "Overlapping edit", "");
+    EXPECT(!nestedBegin["ok"].get<bool>(), "Overlapping begin must not commit the active transaction");
 
     auto leadTrackRes = studio.addTrack("Lead Synth", "midi", "pluck_lead", "#a855f7", "agent");
     EXPECT(leadTrackRes["ok"].get<bool>(), "addTrack should succeed");
@@ -78,11 +80,20 @@ int runAmartrackEngineTests() {
     auto spRes = studio.splitClip(clipId, 4.0, "musician");
     EXPECT(spRes["ok"].get<bool>(), "splitClip should succeed");
 
-    // 5. Test Revert of Agent Transaction!
+    // 5. Historical snapshot revert must preserve subsequent musician changes.
+    auto stateBeforeRejectedRevert = studio.getSessionState();
+    auto staleRevert = studio.revertTransaction(txId);
+    EXPECT(!staleRevert["ok"].get<bool>(), "Historical snapshot revert must be rejected");
+    EXPECT(studio.getSessionState() == stateBeforeRejectedRevert, "Rejected revert must preserve session");
+
+    // A fresh transaction can still be reverted immediately.
+    EXPECT(studio.beginTransaction("agent", "Temporary rename", "")["ok"].get<bool>(), "Fresh begin succeeds");
+    EXPECT(studio.updateTrack(leadTrackId, {{"name", "Temporary name"}}, "agent")["ok"].get<bool>(), "Rename succeeds");
+    txId = studio.commitTransaction()["transaction"]["id"];
     auto revRes = studio.revertTransaction(txId);
     EXPECT(revRes["ok"].get<bool>(), "revertTransaction should succeed");
-    EXPECT(studio.getSessionState()["tracks"].size() == 4, "Reverting agent tx should restore 4 tracks");
-    std::cout << "  PASS: Revert transaction cleanly restored pre-agent session state" << std::endl;
+    EXPECT(studio.getSessionState()["tracks"].size() == 5, "Reverting rename preserves later musical edits");
+    std::cout << "  PASS: Stale revert rejected; latest transaction reverted without losing later edits" << std::endl;
 
     // 6. Test Undo & Redo
     auto undoRes = studio.undo();
@@ -90,7 +101,7 @@ int runAmartrackEngineTests() {
     EXPECT(studio.getSessionState()["tracks"].size() == 5, "Undoing revert should restore 5 tracks");
     auto redoRes = studio.redo();
     EXPECT(redoRes["ok"].get<bool>(), "redo should succeed");
-    EXPECT(studio.getSessionState()["tracks"].size() == 4, "Redo should return to 4 tracks");
+    EXPECT(studio.getSessionState()["tracks"].size() == 5, "Redo preserves 5 tracks");
     std::cout << "  PASS: Undo/Redo stack verified" << std::endl;
 
     // 7. Test .tracktionedit Save & Reload
@@ -104,7 +115,7 @@ int runAmartrackEngineTests() {
 
     auto loadRes = studio.loadSessionFromFile(savedPath);
     EXPECT(loadRes["ok"].get<bool>(), "loadSessionFromFile should succeed");
-    EXPECT(studio.getSessionState()["tracks"].size() == 4, "Reloaded .tracktionedit should restore 4 tracks");
+    EXPECT(studio.getSessionState()["tracks"].size() == 5, "Reloaded .tracktionedit should restore 5 tracks");
     std::cout << "  PASS: Native .tracktionedit save & reload verified" << std::endl;
 
     // 8. Test Note Preview render

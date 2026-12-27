@@ -12,9 +12,11 @@ import { AgentMessage, ProviderConfig } from './types.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '../..');
 const ENGINE_PORT = Number(process.env.AMARTRACK_ENGINE_PORT || 48080);
+const ENGINE_HOST = process.env.AMARTRACK_ENGINE_HOST || '127.0.0.1';
 const SERVER_PORT = Number(process.env.AMARTRACK_SERVER_PORT || 48090);
+const SERVER_HOST = process.env.AMARTRACK_SERVER_HOST || '127.0.0.1';
 const ENGINE_URL = process.env.AMARTRACK_ENGINE_URL || `http://127.0.0.1:${ENGINE_PORT}`;
-const WORKSPACE_DIR = path.resolve(REPO_ROOT, '.amartrack');
+const WORKSPACE_DIR = path.resolve(REPO_ROOT, process.env.AMARTRACK_WORKSPACE || '.amartrack');
 const AUDIO_UPLOAD_DIR = path.join(WORKSPACE_DIR, 'assets', 'audio');
 
 fs.mkdirSync(AUDIO_UPLOAD_DIR, { recursive: true });
@@ -51,10 +53,14 @@ async function ensureEngineRunning(): Promise<void> {
   }
 
   console.log(`[amartrack-server] Launching Tracktion Engine: ${bin}`);
-  engineProc = spawn(bin, ['--port', String(ENGINE_PORT), '--workspace', WORKSPACE_DIR], {
-    cwd: REPO_ROOT,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
+  engineProc = spawn(
+    bin,
+    ['--host', ENGINE_HOST, '--port', String(ENGINE_PORT), '--workspace', WORKSPACE_DIR],
+    {
+      cwd: REPO_ROOT,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }
+  );
 
   engineProc.stdout?.on('data', (d) => process.stdout.write(d));
   engineProc.stderr?.on('data', (d) => process.stderr.write(d));
@@ -241,6 +247,7 @@ app.get('/api/engine/events', async (req, res) => {
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders?.();
 
     const reader = upstream.body?.getReader();
@@ -316,6 +323,6 @@ process.on('SIGTERM', () => {
 });
 
 await ensureEngineRunning();
-app.listen(SERVER_PORT, '127.0.0.1', () => {
-  console.log(`[amartrack-server] Studio server listening on http://127.0.0.1:${SERVER_PORT}`);
+app.listen(SERVER_PORT, SERVER_HOST, () => {
+  console.log(`[amartrack-server] Studio server listening on http://${SERVER_HOST}:${SERVER_PORT}`);
 });

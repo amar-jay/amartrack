@@ -18,7 +18,7 @@ export class EngineClient {
     } catch {
       throw new Error(`Engine returned non-JSON (${res.status}): ${text.slice(0, 200)}`);
     }
-    if (!res.ok) {
+    if (!res.ok || data?.ok === false) {
       throw new Error(data?.error || `Engine HTTP ${res.status}`);
     }
     return data as T;

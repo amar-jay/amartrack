@@ -35,6 +35,8 @@ export interface Clip {
   lengthBeats: number;
   muted: boolean;
   notes?: MidiNote[];
+  /** MIDI sequence beat at the visible clip start (for trimmed clips). */
+  contentOffsetBeats?: number;
   sourceFile?: string;
   offsetSeconds?: number;
   gainDb?: number;
