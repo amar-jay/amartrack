@@ -31,7 +31,7 @@ export interface SettingsState {
 type SettingsData = Omit<SettingsState, 'set' | 'reset'>;
 
 export const DEFAULT_SETTINGS: SettingsData = {
-  theme: 'ember',
+  theme: 'dark',
   trackColorMode: 'harmonized',
   density: 'comfortable',
   followPlayhead: true,

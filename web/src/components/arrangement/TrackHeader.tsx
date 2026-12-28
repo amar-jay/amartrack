@@ -6,9 +6,9 @@ import { INSTRUMENT_PRESETS, presetInfo, Track } from '../../types';
 import { TRACK_SWATCHES, useTrackPalette } from '../../lib/color';
 import { copyText, trackReference } from '../../lib/agentRef';
 import { formatDb } from '../../lib/format';
-import { cx, IconButton } from '../ui/Button';
-import { HSlider, dbToPos, posToDb } from '../ui/Fader';
-import { Popover } from '../ui/Overlay';
+import { cx, IconButton } from '../kit/Button';
+import { HSlider, dbToPos, posToDb } from '../kit/Fader';
+import { Popover } from '../kit/Overlay';
 
 export function TrackIcon({ type, size = 13 }: { type: Track['type']; size?: number }) {
   if (type === 'drums') return <Drum size={size} />;
@@ -52,7 +52,6 @@ export const TrackHeader = memo(function TrackHeader({ track, height, change }: 
     openMenu(e.clientX, e.clientY, [
       { label: 'Rename', icon: <Pencil size={13} />, onSelect: () => { setName(track.name); setEditing(true); } },
       { label: 'Change colour…', icon: <Palette size={13} />, onSelect: () => setColorOpen(true) },
-      { label: 'Show devices', icon: <SlidersHorizontal size={13} />, onSelect: () => setDockTab('devices') },
       {
         label: 'Copy reference for agent',
         icon: <Clipboard size={13} />,
@@ -179,7 +178,7 @@ export const TrackHeader = memo(function TrackHeader({ track, height, change }: 
             className="flex-1"
             onCommit={(v) => void updateTrack(track.id, { volumeDb: v })}
           />
-          <span className="lcd w-9 shrink-0 text-right text-2xs text-muted">{formatDb(track.volumeDb)}</span>
+          <span className="lcd w-9 shrink-0 text-right text-2xs text-subtle">{formatDb(track.volumeDb)}</span>
         </div>
       </div>
     </div>
@@ -209,8 +208,8 @@ function MuteSolo({
         'flex h-[18px] w-[18px] items-center justify-center rounded-[4px] font-mono text-[10px] font-bold transition-colors',
         active
           ? tone === 'warn'
-            ? 'bg-warn text-on-accent'
-            : 'bg-accent text-on-accent'
+            ? 'bg-warn text-on-brand'
+            : 'bg-brand text-on-brand'
           : 'border border-line-strong text-faint hover:border-faint hover:text-fg'
       )}
     >

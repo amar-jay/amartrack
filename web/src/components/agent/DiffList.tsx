@@ -2,7 +2,7 @@ import { useStudioStore } from '../../store/studioStore';
 import { TransactionRecord } from '../../types';
 import { barRangeLabel } from '../../lib/format';
 import { findClip } from '../../lib/diff';
-import { cx } from '../ui/Button';
+import { cx } from '../kit/Button';
 
 function Row({
   sign,
@@ -15,7 +15,7 @@ function Row({
   detail?: string;
   onClick?: () => void;
 }) {
-  const tone = sign === '+' ? 'text-add' : sign === '−' ? 'text-del' : sign === '~' ? 'text-mod' : 'text-muted';
+  const tone = sign === '+' ? 'text-add' : sign === '−' ? 'text-del' : sign === '~' ? 'text-mod' : 'text-subtle';
   return (
     <button
       disabled={!onClick}

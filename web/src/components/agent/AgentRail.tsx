@@ -20,8 +20,8 @@ import { TransactionRecord } from '../../types';
 import { diffStats, findClip, touchedRange } from '../../lib/diff';
 import { agentBriefing, cli, clipReference, copyText, notesReference, rangeReference } from '../../lib/agentRef';
 import { barRangeLabel, timeAgo } from '../../lib/format';
-import { Button, cx, IconButton } from '../ui/Button';
-import { Segmented } from '../ui/Controls';
+import { Button, cx, IconButton } from '../kit/Button';
+import { Segmented } from '../kit/Controls';
 import { DiffList } from './DiffList';
 import { CueList } from './Cues';
 import { MapPin } from 'lucide-react';
@@ -63,7 +63,7 @@ export function AgentRail() {
   const cues = useStudioStore((s) => s.cues);
 
   return (
-    <aside className="flex h-full w-[340px] shrink-0 flex-col border-l border-line bg-surface">
+    <aside className="flex h-full w-[300px] xl:w-[340px] shrink-0 flex-col border-l border-line bg-surface">
       <PresenceHeader />
       <div className="flex h-9 shrink-0 items-center gap-1 border-b border-line px-2">
         <RailTab
@@ -103,7 +103,7 @@ function RailTab({
       onClick={onClick}
       className={cx(
         'flex h-7 items-center gap-1.5 rounded-md px-2.5 text-sm font-medium transition-colors',
-        active ? 'bg-fg/[0.07] text-fg' : 'text-muted hover:text-fg'
+        active ? 'bg-fg/[0.07] text-fg' : 'text-subtle hover:text-fg'
       )}
     >
       {icon}
@@ -112,7 +112,7 @@ function RailTab({
         <span
           className={cx(
             'lcd min-w-[18px] rounded-full px-1.5 text-center text-2xs leading-4',
-            muted ? 'bg-fg/[0.08] text-muted' : 'bg-accent text-on-accent'
+            muted ? 'bg-fg/[0.08] text-subtle' : 'bg-brand text-on-brand'
           )}
         >
           {count}
@@ -160,20 +160,20 @@ function PresenceHeader() {
         <div
           className={cx(
             'relative flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border',
-            editing ? 'border-agent/50 bg-agent/15 text-agent' : pending.length ? 'border-accent/40 bg-accent/10 text-accent' : 'border-line bg-raised text-muted'
+            editing ? 'border-agent/50 bg-agent/15 text-agent' : pending.length ? 'border-brand/40 bg-brand/10 text-brand' : 'border-line bg-raised text-subtle'
           )}
         >
           <Terminal size={16} />
           <span
             className={cx(
               'absolute -right-0.5 -top-0.5 h-2.5 w-2.5 rounded-full border-2 border-surface',
-              connection !== 'online' ? 'bg-danger' : editing ? 'animate-ember bg-agent' : pending.length ? 'bg-accent' : 'bg-faint'
+              connection !== 'online' ? 'bg-danger' : editing ? 'animate-ember bg-agent' : pending.length ? 'bg-brand' : 'bg-faint'
             )}
           />
         </div>
         <div className="min-w-0">
           <div className="text-[13px] font-semibold leading-5">{title}</div>
-          <div className="text-xs leading-4 text-muted">{detail}</div>
+          <div className="text-xs leading-4 text-subtle">{detail}</div>
         </div>
       </div>
     </div>
@@ -206,7 +206,7 @@ function StatChip({ tone, children }: { tone: 'add' | 'del' | 'mod' | 'neutral';
         ? 'bg-del/12 text-del border-del/25'
         : tone === 'mod'
           ? 'bg-mod/12 text-mod border-mod/25'
-          : 'bg-fg/[0.05] text-muted border-line';
+          : 'bg-fg/[0.05] text-subtle border-line';
   return <span className={cx('lcd rounded-[4px] border px-1.5 py-px text-2xs', cls)}>{children}</span>;
 }
 
@@ -273,7 +273,7 @@ function ReviewCard({ tx }: { tx: TransactionRecord }) {
               <div className="truncate text-[13px] font-semibold leading-5">{tx.title}</div>
               <div className="shrink-0 text-2xs text-faint">{timeAgo(tx.timestamp, now)}</div>
             </div>
-            {tx.prompt && <div className="mt-0.5 line-clamp-3 text-xs italic leading-4 text-muted">“{tx.prompt}”</div>}
+            {tx.prompt && <div className="mt-0.5 line-clamp-3 text-xs italic leading-4 text-subtle">“{tx.prompt}”</div>}
             <div className="mt-1 text-xs leading-4 text-fg/70">{tx.summary}</div>
           </div>
         </div>
@@ -303,7 +303,7 @@ function ReviewCard({ tx }: { tx: TransactionRecord }) {
         {range && (
           <button
             onClick={() => void loop(tx.id)}
-            className="flex h-6 items-center gap-1 rounded-md border border-line px-1.5 text-2xs text-muted hover:border-line-strong hover:text-fg"
+            className="flex h-6 items-center gap-1 rounded-md border border-line px-1.5 text-2xs text-subtle hover:border-line-strong hover:text-fg"
             title="Loop the passage this change touched"
           >
             <Repeat size={11} />
@@ -382,7 +382,7 @@ function HistoryList() {
                 <div
                   className={cx(
                     'relative z-[1] mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full border',
-                    tx.actor === 'agent' ? 'border-agent/40 bg-agent/15 text-agent' : 'border-line-strong bg-raised text-muted'
+                    tx.actor === 'agent' ? 'border-agent/40 bg-agent/15 text-agent' : 'border-line-strong bg-raised text-subtle'
                   )}
                 >
                   {tx.actor === 'agent' ? <Bot size={11} /> : <User size={11} />}
@@ -400,7 +400,7 @@ function HistoryList() {
                       <span
                         className={cx(
                           'shrink-0 rounded px-1 text-[9px] font-semibold uppercase tracking-wide',
-                          status === 'pending' ? 'bg-accent/15 text-accent' : status === 'reverted' ? 'bg-del/12 text-del' : 'bg-add/12 text-add'
+                          status === 'pending' ? 'bg-brand/15 text-brand' : status === 'reverted' ? 'bg-del/12 text-del' : 'bg-add/12 text-add'
                         )}
                       >
                         {status}
@@ -448,10 +448,10 @@ function ConnectAgent() {
     <div className="space-y-3">
       <div className="rounded-xl border border-line bg-raised p-3.5">
         <div className="mb-1 flex items-center gap-2 text-[13px] font-semibold">
-          <Code2 size={14} className="text-accent" />
+          <Code2 size={14} className="text-brand" />
           {agentSeen ? 'Nothing waiting for review' : 'Bring your agent'}
         </div>
-        <p className="text-xs leading-[18px] text-muted">
+        <p className="text-xs leading-[18px] text-subtle">
           Your agent runs in a terminal (Claude Code, Codex, or your own scripts). It reads and edits this session through the Amartrack
           CLI and JavaScript SDK, so it can write code to make musical changes. Each change it makes lands here with A/B audio for you to
           keep or revert.
@@ -465,7 +465,7 @@ function ConnectAgent() {
         </div>
       </div>
       <div className="rounded-xl border border-dashed border-line p-3 text-xs leading-[18px] text-faint">
-        Tip: select a clip, some notes, or loop a passage, then use <span className="text-muted">Copy briefing</span> below. Your agent
+        Tip: select a clip, some notes, or loop a passage, then use <span className="text-subtle">Copy briefing</span> below. Your agent
         gets the session map, your focus, and how to work with you.
       </div>
     </div>

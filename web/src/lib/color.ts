@@ -1,5 +1,5 @@
 import { useSettings } from '../store/settingsStore';
-import { themeInfo } from '../theme/themes';
+import { trackTone } from '../theme/themes';
 
 function hexToHsl(hex: string): { h: number; s: number; l: number } | null {
   const m = /^#?([0-9a-f]{6})$/i.exec(hex.trim());
@@ -40,7 +40,7 @@ export function trackPalette(color: string, themeId: string, mode: 'harmonized' 
   const hit = cache.get(key);
   if (hit) return hit;
   const hsl = hexToHsl(color) ?? { h: 24, s: 70, l: 60 };
-  const t = themeInfo(themeId as never).track;
+  const t = trackTone(themeId as never);
   const s = mode === 'harmonized' ? Math.min(hsl.s, t.s) * 0.35 + t.s * 0.65 : hsl.s;
   const l = mode === 'harmonized' ? t.l : hsl.l;
   const h = Math.round(hsl.h);

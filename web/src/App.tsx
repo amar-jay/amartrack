@@ -8,7 +8,7 @@ import { AgentRail } from './components/agent/AgentRail';
 import { ReviewBar } from './components/agent/ReviewBar';
 import { MarkComposer } from './components/agent/Cues';
 import { PromptDialogHost, SettingsModal, Toasts } from './components/Shell';
-import { ContextMenu } from './components/ui/Overlay';
+import { ContextMenu } from './components/kit/Overlay';
 
 function isTyping(e: KeyboardEvent) {
   const t = e.target as HTMLElement | null;
@@ -90,7 +90,7 @@ export default function App() {
 
   if (loading && !session) {
     return (
-      <div className="flex h-full flex-col items-center justify-center gap-3 text-muted">
+      <div className="flex h-full flex-col items-center justify-center gap-3 text-subtle">
         <EmberMark size={40} />
         <div className="flex items-center gap-2 text-sm">
           <Loader2 size={14} className="animate-spin" /> Connecting to the Tracktion engine…
