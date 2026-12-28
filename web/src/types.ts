@@ -35,6 +35,8 @@ export interface Clip {
   lengthBeats: number;
   muted: boolean;
   notes?: MidiNote[];
+  /** Source-sequence beat shown at the clip's left edge (MIDI). */
+  contentOffsetBeats?: number;
   sourceFile?: string;
   offsetSeconds?: number;
   gainDb?: number;
@@ -168,22 +170,6 @@ export interface TransactionRecord {
   hasAfterAudio: boolean;
 }
 
-export interface AgentToolCallLog {
-  tool: string;
-  args: Record<string, unknown>;
-  resultSummary: string;
-  ok: boolean;
-}
-
-export interface AgentMessage {
-  id: string;
-  role: 'user' | 'assistant';
-  content: string;
-  timestamp: string;
-  transactionId?: string;
-  toolCalls?: AgentToolCallLog[];
-}
-
 export interface SavedSessionInfo {
   name: string;
   filePath: string;
@@ -194,18 +180,18 @@ export interface SavedSessionInfo {
 export const NOTE_NAMES = ['C', 'C#', 'D', 'Eb', 'E', 'F', 'F#', 'G', 'Ab', 'A', 'Bb', 'B'] as const;
 
 export const INSTRUMENT_PRESETS = [
-  { id: 'rhodes', label: 'Warm Rhodes (4OSC)', type: 'midi' },
-  { id: 'piano_keys', label: 'Studio Keys (4OSC)', type: 'midi' },
-  { id: 'warm_pad', label: 'Analog Pad (4OSC)', type: 'midi' },
-  { id: 'sub_bass', label: 'Deep Sub Bass (4OSC)', type: 'midi' },
-  { id: 'synth_bass', label: 'Analog Synth Bass (4OSC)', type: 'midi' },
-  { id: 'pluck_lead', label: 'Pluck Lead (4OSC)', type: 'midi' },
-  { id: 'acid_lead', label: 'Acid Lead (4OSC)', type: 'midi' },
-  { id: 'fm_bell', label: 'Glass FM Bell (4OSC)', type: 'midi' },
-  { id: 'drum_kit_lofi', label: 'Dusty Lo-Fi Kit (Sampler)', type: 'drums' },
-  { id: 'drum_kit_house', label: 'House Club Kit (Sampler)', type: 'drums' },
-  { id: 'drum_kit_808', label: '808 Trap Kit (Sampler)', type: 'drums' },
-  { id: 'none', label: 'Audio Channel (No Synth)', type: 'audio' },
+  { id: 'rhodes', label: 'Warm Rhodes', engine: '4OSC', type: 'midi' },
+  { id: 'piano_keys', label: 'Studio Keys', engine: '4OSC', type: 'midi' },
+  { id: 'warm_pad', label: 'Analog Pad', engine: '4OSC', type: 'midi' },
+  { id: 'sub_bass', label: 'Deep Sub Bass', engine: '4OSC', type: 'midi' },
+  { id: 'synth_bass', label: 'Analog Synth Bass', engine: '4OSC', type: 'midi' },
+  { id: 'pluck_lead', label: 'Pluck Lead', engine: '4OSC', type: 'midi' },
+  { id: 'acid_lead', label: 'Acid Lead', engine: '4OSC', type: 'midi' },
+  { id: 'fm_bell', label: 'Glass FM Bell', engine: '4OSC', type: 'midi' },
+  { id: 'drum_kit_lofi', label: 'Dusty Lo-Fi Kit', engine: 'Sampler', type: 'drums' },
+  { id: 'drum_kit_house', label: 'House Club Kit', engine: 'Sampler', type: 'drums' },
+  { id: 'drum_kit_808', label: '808 Trap Kit', engine: 'Sampler', type: 'drums' },
+  { id: 'none', label: 'Audio Channel', engine: 'Audio', type: 'audio' },
 ] as const;
 
 export const FX_TYPES = [
@@ -238,11 +224,24 @@ export function midiPitchToName(pitch: number): string {
   return `${NOTE_NAMES[((pitch % 12) + 12) % 12]}${octave}`;
 }
 
-export function formatBarBeat(beat: number, beatsPerBar = 4): string {
-  const clamped = Math.max(0, beat);
-  const bar = Math.floor(clamped / beatsPerBar) + 1;
-  const rem = clamped % beatsPerBar;
-  const beatInBar = Math.floor(rem) + 1;
-  const ticks = Math.floor((rem - Math.floor(rem)) * 100);
-  return `${String(bar).padStart(2, '0')}.${beatInBar}.${String(ticks).padStart(2, '0')}`;
+export const SCALES: Record<string, number[]> = {
+  major: [0, 2, 4, 5, 7, 9, 11],
+  minor: [0, 2, 3, 5, 7, 8, 10],
+  dorian: [0, 2, 3, 5, 7, 9, 10],
+  phrygian: [0, 1, 3, 5, 7, 8, 10],
+  lydian: [0, 2, 4, 6, 7, 9, 11],
+  mixolydian: [0, 2, 4, 5, 7, 9, 10],
+  harmonic_minor: [0, 2, 3, 5, 7, 8, 11],
+  pentatonic: [0, 2, 4, 7, 9],
+  minor_pentatonic: [0, 3, 5, 7, 10],
+  blues: [0, 3, 5, 6, 7, 10],
+  chromatic: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+};
+
+export function scaleLabel(scale: string): string {
+  return scale.replace(/_/g, ' ');
+}
+
+export function presetInfo(id: string) {
+  return INSTRUMENT_PRESETS.find((p) => p.id === id);
 }

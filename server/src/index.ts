@@ -6,8 +6,6 @@ import fs from 'node:fs';
 import { spawn, ChildProcess } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { EngineClient } from './engineClient.js';
-import { runAgentTurn } from './agent/runner.js';
-import { AgentMessage, ProviderConfig } from './types.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '../..');
@@ -83,30 +81,6 @@ async function ensureEngineRunning(): Promise<void> {
   console.error('[amartrack-server] Timed out waiting for amartrack-engine to start.');
 }
 
-// Default provider auto-detects env keys, falling back to zero-config Built-in Composer!
-let providerConfig: ProviderConfig = {
-  provider: process.env.ANTHROPIC_API_KEY
-    ? 'anthropic'
-    : process.env.OPENAI_API_KEY
-      ? 'openai'
-      : process.env.GEMINI_API_KEY
-        ? 'gemini'
-        : 'local',
-  apiKey: process.env.ANTHROPIC_API_KEY || process.env.OPENAI_API_KEY || process.env.GEMINI_API_KEY || '',
-  model: process.env.AMARTRACK_LLM_MODEL || '',
-  baseUrl: process.env.AMARTRACK_LLM_BASE_URL || '',
-};
-
-const chatMessages: AgentMessage[] = [
-  {
-    id: 'welcome_1',
-    role: 'assistant',
-    timestamp: new Date().toISOString(),
-    content:
-      'Welcome to **Amartrack Studio** (powered by **Tracktion Engine**).\n\nI can sketch full arrangements, compose melodies, layer pads or basslines, humanize/quantize MIDI, insert Tracktion FX plugins, generate audio stems, and balance your mix. Every edit I make is grouped into a **Change Card** so you can inspect note-level diffs, **A/B audition** before & after, and **Keep** or **Revert** with one click.',
-  },
-];
-
 const app = express();
 app.use(cors());
 app.use(express.json({ limit: '10mb' }));
@@ -156,86 +130,78 @@ app.post('/api/audio/upload', upload.single('file'), async (req, res) => {
   }
 });
 
-// AI Agent Chat & Configuration
-app.get('/api/agent/messages', (_req, res) => {
-  res.json({ ok: true, messages: chatMessages });
-});
+// Cues: the musician's marks and notes for the background agent.
+// The agent reads them through the Amartrack CLI (cues / cue-ack / cue-done).
+interface Cue {
+  id: string;
+  text: string;
+  kind: 'note' | 'sample';
+  trackId?: string | null;
+  clipId?: string | null;
+  startBeat?: number | null;
+  endBeat?: number | null;
+  status: 'open' | 'seen' | 'done';
+  createdAt: string;
+  updatedAt: string;
+  agentNote?: string;
+}
+const CUES_FILE = path.join(WORKSPACE_DIR, 'cues.json');
+let cues: Cue[] = [];
+try {
+  cues = JSON.parse(fs.readFileSync(CUES_FILE, 'utf8'));
+} catch {
+  cues = [];
+}
+const saveCues = () => fs.writeFileSync(CUES_FILE, JSON.stringify(cues, null, 2));
+const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
 
-app.get('/api/agent/config', (_req, res) => {
-  res.json({
-    ok: true,
-    config: {
-      provider: providerConfig.provider,
-      model: providerConfig.model || '',
-      baseUrl: providerConfig.baseUrl || '',
-      hasApiKey: Boolean(providerConfig.apiKey),
-    },
-    mcpSnippet: {
-      mcpServers: {
-        amartrack: {
-          command: 'node',
-          args: [path.join(REPO_ROOT, 'server', 'dist', 'mcp', 'mcpServer.js')],
-          env: { AMARTRACK_ENGINE_URL: ENGINE_URL },
-        },
-      },
-    },
-  });
+app.get('/api/cues', (req, res) => {
+  const all = req.query.all === '1' || req.query.all === 'true';
+  res.json({ ok: true, cues: all ? cues : cues.filter((c) => c.status !== 'done') });
 });
-
-app.post('/api/agent/config', (req, res) => {
-  const { provider, apiKey, model, baseUrl } = req.body || {};
-  if (provider) providerConfig.provider = provider;
-  if (typeof apiKey === 'string' && apiKey.length > 0) providerConfig.apiKey = apiKey;
-  if (typeof model === 'string') providerConfig.model = model;
-  if (typeof baseUrl === 'string') providerConfig.baseUrl = baseUrl;
-  res.json({ ok: true, provider: providerConfig.provider });
-});
-
-app.post('/api/agent/chat', async (req, res) => {
-  const prompt = String(req.body?.prompt || '').trim();
-  if (!prompt) {
-    res.status(400).json({ ok: false, error: 'Prompt is required' });
+app.post('/api/cues', (req, res) => {
+  const b = req.body || {};
+  const text = String(b.text || '').trim();
+  if (!text) {
+    res.status(400).json({ ok: false, error: 'Cue text is required' });
     return;
   }
-
-  const userMsg: AgentMessage = {
-    id: `msg_${Date.now()}_u`,
-    role: 'user',
-    content: prompt,
-    timestamp: new Date().toISOString(),
+  const now = new Date().toISOString();
+  const cue: Cue = {
+    id: `cue_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`,
+    text,
+    kind: b.kind === 'sample' ? 'sample' : 'note',
+    trackId: b.trackId || null,
+    clipId: b.clipId || null,
+    startBeat: num(b.startBeat),
+    endBeat: num(b.endBeat),
+    status: 'open',
+    createdAt: now,
+    updatedAt: now,
   };
-  chatMessages.push(userMsg);
-
-  try {
-    const result = await runAgentTurn(engineClient, prompt, providerConfig);
-    const assistantMsg: AgentMessage = {
-      id: `msg_${Date.now()}_a`,
-      role: 'assistant',
-      content: result.reply,
-      timestamp: new Date().toISOString(),
-      transactionId: result.transaction?.id,
-      toolCalls: result.toolCalls,
-    };
-    chatMessages.push(assistantMsg);
-
-    const hist = await engineClient.getHistory();
-    res.json({
-      ok: true,
-      message: assistantMsg,
-      transaction: result.transaction,
-      session: result.session,
-      history: hist.history,
-    });
-  } catch (err: any) {
-    const errMsg: AgentMessage = {
-      id: `msg_${Date.now()}_e`,
-      role: 'assistant',
-      content: `I hit an issue while editing the session: ${err?.message || String(err)}`,
-      timestamp: new Date().toISOString(),
-    };
-    chatMessages.push(errMsg);
-    res.status(500).json({ ok: false, error: err?.message || String(err), message: errMsg });
+  cues.push(cue);
+  saveCues();
+  res.json({ ok: true, cue });
+});
+app.patch('/api/cues/:id', (req, res) => {
+  const cue = cues.find((c) => c.id === req.params.id);
+  if (!cue) {
+    res.status(404).json({ ok: false, error: `Cue not found: ${req.params.id}` });
+    return;
   }
+  const b = req.body || {};
+  if (['open', 'seen', 'done'].includes(b.status)) cue.status = b.status;
+  if (typeof b.text === 'string' && b.text.trim()) cue.text = b.text.trim();
+  if (typeof b.agentNote === 'string') cue.agentNote = b.agentNote;
+  cue.updatedAt = new Date().toISOString();
+  saveCues();
+  res.json({ ok: true, cue });
+});
+app.delete('/api/cues/:id', (req, res) => {
+  const before = cues.length;
+  cues = cues.filter((c) => c.id !== req.params.id);
+  saveCues();
+  res.json({ ok: before !== cues.length });
 });
 
 // SSE proxy from amartrack-engine -> browser UI

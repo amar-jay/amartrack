@@ -16,8 +16,5 @@ services:
       AMARTRACK_ENGINE_HOST: "0.0.0.0"
       AMARTRACK_ENGINE_PORT: "48080"
       AMARTRACK_WORKSPACE: "/app/.amartrack"
-      ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
-      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
-      GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
     volumes:
       - ./.amartrack:/app/.amartrack

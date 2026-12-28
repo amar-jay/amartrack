@@ -77,3 +77,16 @@ npm run --silent cli -- load /absolute/engine/path/session.tracktionedit
 ```
 
 Use `hasBeforeAudio` and `hasAfterAudio` from `history` to check which transaction WAVs are cached. Choose `accept` to keep a change or `revert` to restore its before state. Revert requires the transaction’s after revision to still be current. The browser can review the same history. Render destinations are local to the CLI. Save and load paths are absolute paths on the engine host. `save` with no path uses the engine’s sessions directory. Loading replaces the open session and clears its in-memory review and undo history.
+
+## Cues from the musician
+
+The musician never chats with you. They mark spots in the web studio (a bar range on a track or the whole song), write what they want there, and record or drop in samples. These arrive as cues, which the CLI reads from the studio server (`AMARTRACK_SERVER_URL`, default `http://127.0.0.1:48090`).
+
+```sh
+npm run --silent cli -- cues                 # open and in-progress cues
+npm run --silent cli -- cues --all           # include resolved cues
+npm run --silent cli -- cue-ack CUE_ID       # tell the musician you're on it
+npm run --silent cli -- cue-done CUE_ID "Added a counter-melody in bars 5–7"
+```
+
+Each cue has `text`, `kind` (`note` or `sample`), optional `trackId`/`clipId`, and a `startBeat`/`endBeat` range in absolute beats. A `sample` cue points at a freshly recorded or imported audio clip to fit into the song. Workflow: poll `cues`, `cue-ack`, make the change in one titled transaction, `render` to listen, then `cue-done` with a short note. The musician sees status and your note on the cue, plus a review card with A/B audio for the change.

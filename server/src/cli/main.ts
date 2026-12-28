@@ -21,6 +21,9 @@ Commands
   operations                           List callable mutations and argument signatures
   call OP [JSON_ARRAY|-]               Call a named mutation, optionally reading JSON from stdin
   run FILE.mjs [-- SCRIPT_ARGS...]      Run a JavaScript module with the scripting SDK
+  cues [--all]                         List the musician's open cues (marks, notes, samples)
+  cue-ack CUE_ID                       Mark a cue as seen (shown to the musician)
+  cue-done CUE_ID [NOTE]               Resolve a cue with an optional note for the musician
   history                              List pending and reviewed transactions
   accept TRANSACTION_ID                Accept a transaction
   revert TRANSACTION_ID                Revert the current transaction revision
@@ -34,6 +37,7 @@ Commands
 
 Options
   --start BEAT, --end BEAT              Absolute beat range with an exclusive end
+  --server-url URL                      Override AMARTRACK_SERVER_URL for cues (default http://127.0.0.1:48090)
   --engine-url URL                      Override AMARTRACK_ENGINE_URL (default http://127.0.0.1:48080)
   --help, -h                           Show help
 
@@ -60,6 +64,15 @@ async function readJsonArgument(value: string | undefined): Promise<unknown> {
   }
 }
 
+async function cueRequest(base: string, route: string, patch?: Record<string, unknown>) {
+  const res = await fetch(`${base}${route}`, patch
+    ? { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(patch) }
+    : undefined);
+  const data = await res.json().catch(() => null) as { ok?: boolean; error?: string } | null;
+  if (!res.ok || !data || data.ok === false) throw new Error(data?.error || `Cue request failed (${res.status})`);
+  return data;
+}
+
 async function runScript(studio: Amartrack, filePath: string, args: string[]) {
   if (!filePath.endsWith('.mjs')) throw new Error('A .mjs script is required');
   const previousConsole = globalThis.console;
@@ -82,6 +95,8 @@ async function execute(argv: string[]) {
     allowPositionals: true,
     options: {
       'engine-url': { type: 'string' },
+      'server-url': { type: 'string' },
+      all: { type: 'boolean' },
       start: { type: 'string' },
       end: { type: 'string' },
       track: { type: 'string' },
@@ -96,6 +111,7 @@ async function execute(argv: string[]) {
     return;
   }
   const studio = new Amartrack(values['engine-url']);
+  const serverUrl = (values['server-url'] || process.env.AMARTRACK_SERVER_URL || 'http://127.0.0.1:48090').replace(/\/$/, '');
   const range = { startBeat: beat(values.start), endBeat: beat(values.end) };
   const selection = { ...range, trackId: values.track, clipId: values.clip };
   function check(min: number, max = min, options: string[] = []) {
@@ -120,6 +136,9 @@ async function execute(argv: string[]) {
     case 'operations': check(0); result = { operations: listOperations() }; break;
     case 'call': check(1, 2); result = await callOperation(studio, args[0], await readJsonArgument(args[1])); break;
     case 'run': check(1); result = await runScript(studio, args[0], scriptArgs); break;
+    case 'cues': check(0); result = await cueRequest(serverUrl, `/api/cues${values.all ? '?all=1' : ''}`); break;
+    case 'cue-ack': check(1); result = await cueRequest(serverUrl, `/api/cues/${encodeURIComponent(args[0])}`, { status: 'seen' }); break;
+    case 'cue-done': check(1, 2); result = await cueRequest(serverUrl, `/api/cues/${encodeURIComponent(args[0])}`, { status: 'done', ...(args[1] ? { agentNote: args[1] } : {}) }); break;
     case 'history': check(0); result = await studio.getHistory(); break;
     case 'accept': check(1); result = await studio.acceptTransaction(args[0]); break;
     case 'revert': check(1); result = await studio.revertTransaction(args[0]); break;

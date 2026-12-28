@@ -1,46 +1,58 @@
-# Full multi-stage reproducible build for Amartrack Studio (Tracktion Engine + Server + Web UI)
-FROM ubuntu:26.04 AS builder
+# syntax=docker/dockerfile:1
+# Reproducible multi-stage build for Amartrack Studio.
+#
+# Stages are split so the expensive native engine build depends only on the
+# engine sources and third-party code. Editing server/ or web/ reuses the cached
+# engine layer instead of recompiling JUCE and Tracktion Engine.
 
+ARG UBUNTU=ubuntu:26.04
+
+# --- Native Tracktion Engine backend ----------------------------------------
+FROM ${UBUNTU} AS engine
+ARG JOBS=6
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential cmake ninja-build pkg-config git ca-certificates curl \
-    libfreetype-dev libfontconfig1-dev libpng-dev \
-    nodejs npm \
+    build-essential cmake ninja-build pkg-config git ca-certificates \
+    libfreetype-dev libfontconfig1-dev libpng-dev libgl-dev \
+    libx11-dev libxcomposite-dev libxcursor-dev libxext-dev libxinerama-dev \
+    libxrandr-dev libxrender-dev \
     && rm -rf /var/lib/apt/lists/*
-
 WORKDIR /src
-COPY CMakeLists.txt package.json ./
-COPY engine ./engine
+COPY CMakeLists.txt ./
 COPY third_party ./third_party
-COPY server ./server
-COPY web ./web
-
-# 1. Build C++20 Tracktion Engine backend
+COPY engine ./engine
 RUN cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && \
-    cmake --build build --parallel 6
+    cmake --build build --parallel ${JOBS}
 
-# 2. Build TypeScript orchestration + MCP server
-RUN npm --prefix server ci --no-audit --no-fund || npm --prefix server install --no-audit --no-fund && \
-    npm --prefix server run build
+# --- Node server, CLI/SDK, and web studio ------------------------------------
+FROM ${UBUNTU} AS node
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    nodejs npm ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY server/package.json server/package-lock.json ./server/
+RUN npm --prefix server ci --no-audit --no-fund
+COPY web/package.json web/package-lock.json ./web/
+RUN npm --prefix web ci --no-audit --no-fund
+COPY server ./server
+RUN npm --prefix server run build && npm --prefix server prune --omit=dev --no-audit --no-fund
+COPY web ./web
+RUN npm --prefix web run build
 
-# 3. Build React + Vite + WebAudio Studio UI
-RUN npm --prefix web ci --no-audit --no-fund || npm --prefix web install --no-audit --no-fund && \
-    npm --prefix web run build
-
-# Slim production runtime image
-FROM ubuntu:26.04 AS runtime
-
+# --- Slim runtime ------------------------------------------------------------
+FROM ${UBUNTU} AS runtime
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates libfontconfig1 libfreetype6 libpng16-16t64 nodejs \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-COPY --from=builder /src/build/engine/amartrack-engine_artefacts/Release/amartrack-engine /app/build/engine/amartrack-engine_artefacts/Release/amartrack-engine
-COPY --from=builder /src/server/package.json /app/server/package.json
-COPY --from=builder /src/server/dist /app/server/dist
-COPY --from=builder /src/server/node_modules /app/server/node_modules
-COPY --from=builder /src/web/dist /app/web/dist
+COPY --from=engine /src/build/engine/amartrack-engine_artefacts/Release/amartrack-engine /app/build/engine/amartrack-engine_artefacts/Release/amartrack-engine
+COPY --from=node /src/server/package.json /app/server/package.json
+COPY --from=node /src/server/node_modules /app/server/node_modules
+COPY --from=node /src/server/dist /app/server/dist
+COPY --from=node /src/web/dist /app/web/dist
 
 ENV AMARTRACK_SERVER_HOST=0.0.0.0
 ENV AMARTRACK_SERVER_PORT=48090

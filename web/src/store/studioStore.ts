@@ -1,110 +1,194 @@
+import type { ReactNode } from 'react';
 import { create } from 'zustand';
-import {
-  AgentMessage,
-  Clip,
-  SavedSessionInfo,
-  SessionState,
-  Track,
-  TransactionRecord,
-} from '../types';
-import { audioPlayer } from '../audio/AudioPlayer';
+import { useShallow } from 'zustand/react/shallow';
+import { Clip, MidiNote, SavedSessionInfo, SessionState, Track, TransactionRecord } from '../types';
+import { audioPlayer, PlayOptions } from '../audio/AudioPlayer';
+import { useSettings } from './settingsStore';
+import { findClip, primaryClip, touchedRange } from '../lib/diff';
+import { barRangeLabel } from '../lib/format';
 
-export type BottomDockTab = 'piano_roll' | 'audio_editor' | 'mixer' | 'fx_rack';
+export type DockTab = 'editor' | 'mixer' | 'devices';
 export type AuditionMode = 'live' | 'before' | 'after';
+export type FocusArea = 'arrangement' | 'editor' | 'none';
+export type Connection = 'connecting' | 'online' | 'offline';
+export type SettingsSection = 'appearance' | 'editing' | 'agent' | 'shortcuts' | 'about';
 
-interface ProviderSettings {
-  provider: 'local' | 'anthropic' | 'openai' | 'gemini' | 'openai_compatible';
-  model: string;
-  baseUrl: string;
-  hasApiKey: boolean;
+export interface Toast {
+  id: number;
+  text: string;
+  detail?: string;
+  kind: 'info' | 'success' | 'error' | 'agent';
+  action?: { label: string; run: () => void };
 }
+
+export interface MenuItem {
+  label?: string;
+  hint?: string;
+  icon?: ReactNode;
+  danger?: boolean;
+  disabled?: boolean;
+  separator?: boolean;
+  onSelect?: () => void;
+}
+
+export interface PromptDialog {
+  title: string;
+  label: string;
+  initial: string;
+  confirm: string;
+  onSubmit: (value: string) => void;
+}
+
+export interface AgentPresence {
+  status: 'idle' | 'editing';
+  /** External revisions observed in the current burst of activity. */
+  edits: number;
+  lastActivity: number | null;
+  /** Whether any agent activity has been seen in this session. */
+  seen: boolean;
+}
+
+export interface Cue {
+  id: string;
+  text: string;
+  kind: 'note' | 'sample';
+  trackId?: string | null;
+  clipId?: string | null;
+  startBeat?: number | null;
+  endBeat?: number | null;
+  status: 'open' | 'seen' | 'done';
+  createdAt: string;
+  updatedAt: string;
+  agentNote?: string;
+}
+
+/** A spot the musician marked: a range on one track, or on the whole song when trackId is null. */
+export interface Mark {
+  trackId: string | null;
+  start: number;
+  end: number;
+}
+
+type NoteInput = Omit<MidiNote, 'id'> & { id?: string };
 
 interface StudioStore {
   session: SessionState | null;
-  savedSessions: SavedSessionInfo[];
   history: TransactionRecord[];
-  messages: AgentMessage[];
+  savedSessions: SavedSessionInfo[];
+  connection: Connection;
   loading: boolean;
-  engineConnected: boolean;
+
   isPlaying: boolean;
-  isRenderingAudio: boolean;
+  isRendering: boolean;
   playheadBeat: number;
+  playStartBeat: number;
+
   auditionMode: AuditionMode;
-  activeReviewTxId: string | null;
-  showDiffOverlay: boolean;
+  reviewTxId: string | null;
+  agent: AgentPresence;
+
   selectedTrackId: string | null;
   selectedClipId: string | null;
-  bottomTab: BottomDockTab;
-  rightPanelTab: 'chat' | 'changes' | 'settings';
-  rightPanelOpen: boolean;
-  pixelsPerBeat: number;
-  snapBeats: number;
-  agentBusy: boolean;
-  toast: { text: string; kind: 'info' | 'success' | 'error' } | null;
-  providerConfig: ProviderSettings;
-  mcpSnippet: Record<string, unknown> | null;
+  selectedNoteIds: string[];
+  focusArea: FocusArea;
+  dockTab: DockTab;
+  railTab: 'cues' | 'review' | 'history';
+  cues: Cue[];
+  mark: Mark | null;
+  recording: boolean;
 
-  // Lifecycle & sync
+  settingsOpen: boolean;
+  settingsSection: SettingsSection;
+  toasts: Toast[];
+  contextMenu: { x: number; y: number; items: MenuItem[] } | null;
+  prompt: PromptDialog | null;
+  newSessionOpen: boolean;
+
+  // Lifecycle
   init: () => Promise<void>;
   refreshSession: () => Promise<void>;
+  refreshHistory: () => Promise<void>;
   fetchSavedSessions: () => Promise<void>;
-  setToast: (text: string, kind?: 'info' | 'success' | 'error') => void;
 
-  // Selection & View
+  // UI
+  toast: (text: string, kind?: Toast['kind'], opts?: { detail?: string; action?: Toast['action'] }) => void;
+  dismissToast: (id: number) => void;
+  openContextMenu: (x: number, y: number, items: MenuItem[]) => void;
+  closeContextMenu: () => void;
+  openPrompt: (p: PromptDialog) => void;
+  closePrompt: () => void;
+  openSettings: (section?: SettingsSection) => void;
+  closeSettings: () => void;
+  setNewSessionOpen: (open: boolean) => void;
+  setDockTab: (tab: DockTab) => void;
+  setRailTab: (tab: 'cues' | 'review' | 'history') => void;
+  setMark: (mark: Mark | null) => void;
+  fetchCues: () => Promise<void>;
+  addCue: (cue: Partial<Cue> & { text: string }) => Promise<void>;
+  updateCue: (id: string, patch: Partial<Cue>) => Promise<void>;
+  deleteCue: (id: string) => Promise<void>;
+  setRecording: (v: boolean) => void;
+  setFocusArea: (area: FocusArea) => void;
+
+  // Selection
   selectTrack: (trackId: string | null) => void;
-  selectClip: (clipId: string | null, openEditor?: boolean) => void;
-  setBottomTab: (tab: BottomDockTab) => void;
-  setRightPanelTab: (tab: 'chat' | 'changes' | 'settings') => void;
-  setRightPanelOpen: (open: boolean) => void;
-  setPixelsPerBeat: (px: number) => void;
-  setSnapBeats: (snap: number) => void;
-  setActiveReviewTx: (txId: string | null) => void;
-  setShowDiffOverlay: (show: boolean) => void;
-  loopTransactionRange: (txId: string) => Promise<void>;
+  selectClip: (clipId: string | null, opts?: { openEditor?: boolean }) => void;
+  setSelectedNotes: (ids: string[]) => void;
 
-  // Playback & A/B Audition
+  // Transport
   togglePlay: () => Promise<void>;
-  stopPlayback: () => void;
-  seekBeat: (beat: number) => void;
-  setAuditionMode: (mode: AuditionMode, txId?: string) => Promise<void>;
+  play: (fromBeat?: number) => Promise<void>;
+  stop: () => void;
+  seek: (beat: number) => void;
+  returnToStart: () => void;
   previewNote: (trackId: string, pitch: number, velocity?: number) => void;
 
-  // Session & Transport Mutations
+  // Review
+  focusReview: (txId: string | null) => void;
+  setAuditionMode: (mode: AuditionMode, txId?: string) => Promise<void>;
+  auditionTransaction: (txId: string, mode: 'before' | 'after') => Promise<void>;
+  loopTransaction: (txId: string) => Promise<void>;
+  acceptTransaction: (txId: string) => Promise<void>;
+  revertTransaction: (txId: string) => Promise<void>;
+
+  // Session
   setTempo: (bpm: number) => Promise<void>;
-  setTimeSignature: (numerator: number, denominator: number) => Promise<void>;
-  setKey: (keyRoot: number, keyScale: string) => Promise<void>;
-  setLoop: (enabled: boolean, startBeat: number, endBeat: number) => Promise<void>;
+  setTimeSignature: (n: number, d: number) => Promise<void>;
+  setKey: (root: number, scale: string) => Promise<void>;
+  setLoop: (enabled: boolean, start: number, end: number) => Promise<void>;
+  toggleLoop: () => Promise<void>;
   setMasterMix: (volumeDb: number, pan: number) => Promise<void>;
   loadTemplate: (template: string) => Promise<void>;
   loadSavedSession: (filePath: string) => Promise<void>;
   newSession: (name: string, tempo: number, keyRoot: number, keyScale: string) => Promise<void>;
   saveSession: () => Promise<void>;
+  exportMix: () => void;
   undo: () => Promise<void>;
   redo: () => Promise<void>;
 
-  // Track Mutations
+  // Tracks
   addTrack: (name: string, type: 'midi' | 'drums' | 'audio', preset: string) => Promise<void>;
-  updateTrack: (trackId: string, patch: Record<string, unknown>) => Promise<void>;
+  updateTrack: (trackId: string, patch: Partial<Track> & Record<string, unknown>) => Promise<void>;
   deleteTrack: (trackId: string) => Promise<void>;
 
-  // Clip Mutations
+  // Clips
   addMidiClip: (trackId: string, name: string, startBeat: number, lengthBeats: number) => Promise<void>;
-  generateAudioClip: (trackId: string, style: string, startBeat: number, bars: number) => Promise<void>;
   uploadAudioFile: (file: File, trackId?: string, startBeat?: number) => Promise<void>;
-  updateClip: (clipId: string, patch: Record<string, unknown>) => Promise<void>;
-  splitClipAtPlayhead: (clipId: string) => Promise<void>;
+  updateClip: (clipId: string, patch: Record<string, unknown>) => Promise<boolean>;
+  splitClip: (clipId: string, beat?: number) => Promise<void>;
   duplicateClip: (clipId: string) => Promise<void>;
   deleteClip: (clipId: string) => Promise<void>;
 
-  // MIDI Note Mutations
-  addNote: (clipId: string, note: { pitch: number; startBeat: number; lengthBeats: number; velocity: number }) => Promise<void>;
-  updateNote: (clipId: string, noteId: string, patch: Record<string, unknown>) => Promise<void>;
+  // Notes
+  addNotes: (clipId: string, notes: NoteInput[]) => Promise<string[]>;
+  updateNote: (clipId: string, noteId: string, patch: Partial<MidiNote>) => Promise<void>;
+  replaceNotes: (clipId: string, notes: NoteInput[], reselect?: NoteInput[]) => Promise<void>;
   deleteNotes: (clipId: string, noteIds: string[]) => Promise<void>;
-  quantizeClip: (clipId: string, gridBeats: number, strength?: number) => Promise<void>;
+  quantizeClip: (clipId: string, grid: number, strength?: number) => Promise<void>;
   humanizeClip: (clipId: string) => Promise<void>;
   transposeClip: (clipId: string, semitones: number) => Promise<void>;
 
-  // FX Plugin Mutations
+  // Devices
   addPlugin: (trackId: string, type: string) => Promise<void>;
   updatePlugin: (trackId: string, pluginId: string, patch: Record<string, unknown>) => Promise<void>;
   removePlugin: (trackId: string, pluginId: string) => Promise<void>;
@@ -112,904 +196,909 @@ interface StudioStore {
   // Markers
   addMarker: (name: string, beat: number) => Promise<void>;
   deleteMarker: (markerId: string) => Promise<void>;
-
-  // Agent & Change Review
-  sendAgentPrompt: (prompt: string) => Promise<void>;
-  acceptTransaction: (txId: string) => Promise<void>;
-  revertTransaction: (txId: string) => Promise<void>;
-  updateProviderConfig: (cfg: {
-    provider: ProviderSettings['provider'];
-    apiKey?: string;
-    model?: string;
-    baseUrl?: string;
-  }) => Promise<void>;
 }
 
-async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
+class ApiError extends Error {}
+
+async function api<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     ...init,
-    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
+    headers: init?.body instanceof FormData ? init.headers : { 'Content-Type': 'application/json', ...(init?.headers || {}) },
   });
-  const data = await res.json();
-  if (!res.ok || data?.ok === false) {
-    throw new Error(data?.error || `Request failed (${res.status})`);
+  let data: unknown = null;
+  try {
+    data = await res.json();
+  } catch {
+    throw new ApiError(`Engine returned an unreadable response (${res.status})`);
   }
+  const obj = data as { ok?: boolean; error?: string };
+  if (!res.ok || obj?.ok === false) throw new ApiError(obj?.error || `Request failed (${res.status})`);
   return data as T;
 }
 
-function getSelectedDefaults(session: SessionState, curTrackId: string | null, curClipId: string | null) {
-  let trackId = curTrackId;
-  let clipId = curClipId;
-  const trackExists = session.tracks.some((t) => t.id === trackId);
-  if (!trackExists) {
-    const firstMidi = session.tracks.find((t) => t.type !== 'audio') || session.tracks[0];
-    trackId = firstMidi?.id ?? null;
-  }
-  const allClips: Clip[] = session.tracks.flatMap((t) => t.clips);
-  if (!allClips.some((c) => c.id === clipId)) {
-    const track = session.tracks.find((t) => t.id === trackId);
-    clipId = track?.clips[0]?.id ?? allClips[0]?.id ?? null;
-  }
-  return { selectedTrackId: trackId, selectedClipId: clipId };
+const enc = encodeURIComponent;
+const json = (body: unknown): RequestInit => ({ body: JSON.stringify(body) });
+
+function defaultSelection(session: SessionState, trackId: string | null, clipId: string | null) {
+  const tracks = session.tracks;
+  const track = tracks.find((t) => t.id === trackId) ?? tracks.find((t) => t.clips.length) ?? tracks[0];
+  const allClips = tracks.flatMap((t) => t.clips);
+  const clip = allClips.find((c) => c.id === clipId) ?? track?.clips[0] ?? allClips[0];
+  return { selectedTrackId: track?.id ?? null, selectedClipId: clip?.id ?? null };
 }
 
-function prefetchTransactionAudio(tx: TransactionRecord | undefined | null): void {
-  if (!tx) return;
-  if (tx.hasBeforeAudio) {
-    audioPlayer.prefetch(
-      `/api/engine/audio/transactions/${encodeURIComponent(tx.id)}/before`,
-      `tx:${tx.id}:before`
-    );
-  }
-  if (tx.hasAfterAudio) {
-    audioPlayer.prefetch(
-      `/api/engine/audio/transactions/${encodeURIComponent(tx.id)}/after`,
-      `tx:${tx.id}:after`
-    );
+function txAudio(tx: TransactionRecord | undefined | null, mode: 'before' | 'after') {
+  if (!tx) return null;
+  if (mode === 'before' && !tx.hasBeforeAudio) return null;
+  if (mode === 'after' && !tx.hasAfterAudio) return null;
+  return { url: `/api/engine/audio/transactions/${enc(tx.id)}/${mode}`, key: `tx:${tx.id}:${mode}` };
+}
+
+function prefetchTx(tx: TransactionRecord | undefined | null) {
+  for (const mode of ['before', 'after'] as const) {
+    const a = txAudio(tx, mode);
+    if (a) audioPlayer.prefetch(a.url, a.key);
   }
 }
 
-let sseSource: EventSource | null = null;
-let toastTimer: ReturnType<typeof setTimeout> | null = null;
+// Module-level coordination state
+let sse: EventSource | null = null;
+let localPending = 0;
+const ownRevisions = new Set<number>();
+let toastSeq = 0;
+const toastTimers = new Map<number, ReturnType<typeof setTimeout>>();
+let idleTimer: ReturnType<typeof setTimeout> | null = null;
+let historyTimer: ReturnType<typeof setTimeout> | null = null;
 let hotSwapTimer: ReturnType<typeof setTimeout> | null = null;
+const knownTx = new Map<string, string>(); // id -> status
+
+function rememberOwn(rev: number | undefined) {
+  if (typeof rev !== 'number') return;
+  ownRevisions.add(rev);
+  if (ownRevisions.size > 400) {
+    const first = ownRevisions.values().next().value;
+    if (first !== undefined) ownRevisions.delete(first);
+  }
+}
 
 export const useStudioStore = create<StudioStore>((set, get) => {
-  const scheduleLiveHotSwap = (nextSession: SessionState, prevAudioRev?: number) => {
-    const state = get();
-    if (!state.isPlaying || state.auditionMode !== 'live') return;
-    if (prevAudioRev !== undefined && nextSession.audioRevision === prevAudioRev) return;
-
-    if (hotSwapTimer) clearTimeout(hotSwapTimer);
-    hotSwapTimer = setTimeout(async () => {
-      const cur = get();
-      if (!cur.isPlaying || cur.auditionMode !== 'live' || !cur.session) return;
-      const s = cur.session;
-      set({ isRenderingAudio: true });
-      try {
-        await audioPlayer.hotSwap({
-          url: `/api/engine/audio/mix?rev=${s.audioRevision}`,
-          cacheKey: `mix:${s.audioRevision}`,
-          startBeat: cur.playheadBeat,
-          bpm: s.tempo,
-          loopEnabled: s.loopEnabled,
-          loopStartBeat: s.loopStartBeat,
-          loopEndBeat: s.loopEndBeat,
-          onBeat: (beat) => set({ playheadBeat: beat }),
-          onStop: () => set({ isPlaying: false }),
-        });
-      } catch {
-        // Keep previous audio running if a transient render fails
-      } finally {
-        set({ isRenderingAudio: false });
-      }
-    }, 180);
+  // ---------------------------------------------------------------- playback
+  const currentSource = () => {
+    const s = get();
+    if (s.auditionMode !== 'live' && s.reviewTxId) {
+      const a = txAudio(
+        s.history.find((h) => h.id === s.reviewTxId),
+        s.auditionMode
+      );
+      if (a) return a;
+    }
+    const rev = s.session?.audioRevision ?? 0;
+    return { url: `/api/engine/audio/mix?rev=${rev}`, key: `mix:${rev}` };
   };
 
-  const applySessionUpdate = (
-    nextSession: SessionState,
-    extra: Partial<StudioStore> = {}
-  ) => {
-    const prevAudioRev = get().session?.audioRevision;
-    set({ session: nextSession, engineConnected: true, ...extra });
-    scheduleLiveHotSwap(nextSession, prevAudioRev);
+  const playOptions = (startBeat: number): PlayOptions | null => {
+    const s = get();
+    if (!s.session) return null;
+    const src = currentSource();
+    return {
+      url: src.url,
+      cacheKey: src.key,
+      startBeat,
+      bpm: s.session.tempo,
+      loopEnabled: s.session.loopEnabled,
+      loopStartBeat: s.session.loopStartBeat,
+      loopEndBeat: s.session.loopEndBeat,
+      onBeat: (beat) => set({ playheadBeat: beat }),
+      onStop: () => set({ isPlaying: false }),
+    };
+  };
+
+  const hotSwap = async () => {
+    const s = get();
+    if (!s.isPlaying) return;
+    const opts = playOptions(audioPlayer.getCurrentBeat());
+    if (!opts) return;
+    set({ isRendering: !audioPlayer.isCached(opts.cacheKey) });
+    try {
+      await audioPlayer.hotSwap(opts);
+    } catch (err) {
+      get().toast('Could not load audio', 'error', { detail: (err as Error).message });
+    } finally {
+      set({ isRendering: false });
+    }
+  };
+
+  const scheduleLiveHotSwap = (prevAudioRev: number | undefined, next: SessionState) => {
+    const s = get();
+    if (!s.isPlaying || s.auditionMode !== 'live') return;
+    if (prevAudioRev === next.audioRevision) return;
+    if (hotSwapTimer) clearTimeout(hotSwapTimer);
+    hotSwapTimer = setTimeout(() => void hotSwap(), 160);
+  };
+
+  // ---------------------------------------------------------------- session sync
+  const applySession = (next: SessionState, extra: Partial<StudioStore> = {}) => {
+    const prev = get().session;
+    const sel = defaultSelection(next, extra.selectedTrackId ?? get().selectedTrackId, extra.selectedClipId ?? get().selectedClipId);
+    const clipStillThere = findClip(next, sel.selectedClipId);
+    const noteIds = new Set(clipStillThere?.notes?.map((n) => n.id) ?? []);
+    const selectedNoteIds = (extra.selectedNoteIds ?? get().selectedNoteIds).filter((id) => noteIds.has(id));
+    set({ session: next, connection: 'online', ...extra, ...sel, selectedNoteIds });
+    if (prev?.tempo !== next.tempo || prev?.loopEnabled !== next.loopEnabled || prev?.loopStartBeat !== next.loopStartBeat || prev?.loopEndBeat !== next.loopEndBeat) {
+      audioPlayer.updateLoop(next.loopEnabled, next.loopStartBeat, next.loopEndBeat, next.tempo);
+    }
+    scheduleLiveHotSwap(prev?.audioRevision, next);
+  };
+
+  const scheduleHistoryRefresh = (delay = 180) => {
+    if (historyTimer) clearTimeout(historyTimer);
+    historyTimer = setTimeout(() => void get().refreshHistory(), delay);
+  };
+
+  const markAgentIdleLater = () => {
+    if (idleTimer) clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => {
+      set((s) => ({ agent: { ...s.agent, status: 'idle', edits: 0 } }));
+    }, 6000);
+  };
+
+  const noteExternalActivity = () => {
+    set((s) => ({
+      agent: { status: 'editing', edits: s.agent.edits + 1, lastActivity: Date.now(), seen: true },
+    }));
+    markAgentIdleLater();
+  };
+
+  /**
+   * Run a musician mutation. Revisions it produces are remembered so the SSE
+   * echo is not mistaken for agent activity.
+   */
+  async function mutate<T extends { session?: SessionState }>(
+    run: () => Promise<T>,
+    opts: { extra?: (res: T) => Partial<StudioStore>; history?: boolean; error?: string } = {}
+  ): Promise<T | null> {
+    localPending++;
+    try {
+      const res = await run();
+      if (res.session) {
+        rememberOwn(res.session.revision);
+        applySession(res.session, opts.extra?.(res) ?? {});
+      }
+      if (opts.history !== false) scheduleHistoryRefresh(60);
+      return res;
+    } catch (err) {
+      get().toast(opts.error ?? 'Edit failed', 'error', { detail: (err as Error).message });
+      return null;
+    } finally {
+      // Let the SSE echo of this mutation arrive before treating revisions as external
+      setTimeout(() => {
+        localPending = Math.max(0, localPending - 1);
+      }, 250);
+    }
+  }
+
+  const resetPlaybackForNewSession = () => {
+    audioPlayer.stop();
+    audioPlayer.invalidatePreviewCache();
+    set({
+      isPlaying: false,
+      playheadBeat: 0,
+      playStartBeat: 0,
+      reviewTxId: null,
+      auditionMode: 'live',
+      selectedNoteIds: [],
+    });
+  };
+
+  const onHistory = (history: TransactionRecord[], initial = false) => {
+    const fresh: TransactionRecord[] = [];
+    for (const tx of history) {
+      const prev = knownTx.get(tx.id);
+      if (prev === undefined && !initial && tx.actor === 'agent' && tx.status === 'pending_review') fresh.push(tx);
+      knownTx.set(tx.id, tx.status);
+    }
+    set({ history });
+    for (const tx of history) if (tx.status === 'pending_review') prefetchTx(tx);
+
+    const s = get();
+    const newest = history[0];
+    if (s.agent.status === 'editing' && newest && newest.actor === 'musician' && s.session && newest.revisionAfter === s.session.revision) {
+      // External edits came from another musician client, not an agent
+      set((st) => ({ agent: { ...st.agent, status: 'idle', edits: 0 } }));
+    }
+    if (!fresh.length) return;
+
+    const tx = fresh[0];
+    if (idleTimer) clearTimeout(idleTimer);
+    set((st) => ({ agent: { ...st.agent, status: 'idle', edits: 0, seen: true, lastActivity: Date.now() } }));
+    const settings = useSettings.getState();
+    if (settings.agentFocus) {
+      const focus = primaryClip(tx);
+      set({
+        reviewTxId: tx.id,
+        railTab: 'cues',
+    cues: [],
+    mark: null,
+    recording: false,
+        ...(focus ? { selectedClipId: focus.clipId, selectedTrackId: focus.trackId, selectedNoteIds: [] } : {}),
+      });
+    }
+    if (settings.agentAutoAudition && get().isPlaying) {
+      void get().setAuditionMode('after', tx.id);
+    }
+    if (settings.agentToasts) {
+      get().toast(fresh.length > 1 ? `${fresh.length} agent changes ready` : tx.title, 'agent', {
+        detail: tx.summary,
+        action: { label: 'Review', run: () => get().focusReview(tx.id) },
+      });
+    }
+  };
+
+  const connectEvents = () => {
+    if (sse) sse.close();
+    sse = new EventSource('/api/engine/events');
+    sse.onopen = () => {
+      const wasOffline = get().connection === 'offline';
+      set({ connection: 'online' });
+      if (wasOffline) void get().refreshSession().catch(() => {});
+    };
+    sse.onerror = () => {
+      if (sse?.readyState !== EventSource.OPEN) set({ connection: 'offline' });
+    };
+    sse.addEventListener('session_updated', (ev) => {
+      let next: SessionState;
+      try {
+        next = JSON.parse((ev as MessageEvent).data);
+      } catch {
+        return;
+      }
+      const cur = get().session;
+      if (cur && next.revision < cur.revision) return;
+      if (!cur || next.revision > cur.revision) {
+        const mine = localPending > 0 || ownRevisions.has(next.revision);
+        applySession(next);
+        if (!mine) noteExternalActivity();
+      }
+      scheduleHistoryRefresh();
+    });
   };
 
   return {
     session: null,
-    savedSessions: [],
     history: [],
-    messages: [],
+    savedSessions: [],
+    connection: 'connecting',
     loading: true,
-    engineConnected: false,
+
     isPlaying: false,
-    isRenderingAudio: false,
+    isRendering: false,
     playheadBeat: 0,
+    playStartBeat: 0,
+
     auditionMode: 'live',
-    activeReviewTxId: null,
-    showDiffOverlay: true,
+    reviewTxId: null,
+    agent: { status: 'idle', edits: 0, lastActivity: null, seen: false },
+
     selectedTrackId: null,
     selectedClipId: null,
-    bottomTab: 'piano_roll',
-    rightPanelTab: 'chat',
-    rightPanelOpen: true,
-    pixelsPerBeat: 48,
-    snapBeats: 0.25,
-    agentBusy: false,
-    toast: null,
-    providerConfig: { provider: 'local', model: '', baseUrl: '', hasApiKey: false },
-    mcpSnippet: null,
+    selectedNoteIds: [],
+    focusArea: 'arrangement',
+    dockTab: 'editor',
+    railTab: 'cues',
+    cues: [],
+    mark: null,
+    recording: false,
 
-    setToast: (text, kind = 'info') => {
-      if (toastTimer) clearTimeout(toastTimer);
-      set({ toast: { text, kind } });
-      toastTimer = setTimeout(() => set({ toast: null }), 3800);
-    },
+    settingsOpen: false,
+    settingsSection: 'appearance',
+    toasts: [],
+    contextMenu: null,
+    prompt: null,
+    newSessionOpen: false,
 
-    fetchSavedSessions: async () => {
-      try {
-        const res = await apiJson<{ sessions: SavedSessionInfo[] }>('/api/engine/sessions');
-        set({ savedSessions: res.sessions || [] });
-      } catch {
-        // Non-fatal
-      }
-    },
-
+    // ---------------------------------------------------------------- lifecycle
     init: async () => {
-      set({ loading: true });
+      set({ loading: true, connection: 'connecting' });
       try {
-        const [sessRes, msgRes, cfgRes, savedRes] = await Promise.all([
-          apiJson<{ session: SessionState; history: TransactionRecord[] }>('/api/engine/session'),
-          apiJson<{ messages: AgentMessage[] }>('/api/agent/messages'),
-          apiJson<{ config: ProviderSettings; mcpSnippet: Record<string, unknown> }>('/api/agent/config'),
-          apiJson<{ sessions: SavedSessionInfo[] }>('/api/engine/sessions').catch(() => ({ sessions: [] })),
+        const [sess, saved] = await Promise.all([
+          api<{ session: SessionState; history: TransactionRecord[] }>('/api/engine/session'),
+          api<{ sessions: SavedSessionInfo[] }>('/api/engine/sessions').catch(() => ({ sessions: [] })),
         ]);
-        const defaults = getSelectedDefaults(sessRes.session, get().selectedTrackId, get().selectedClipId);
-        const pendingTx = sessRes.history.find((h) => h.status === 'pending_review') || null;
-        if (pendingTx) prefetchTransactionAudio(pendingTx);
-
+        const pending = sess.history.find((h) => h.status === 'pending_review');
         set({
-          session: sessRes.session,
-          savedSessions: savedRes.sessions || [],
-          history: sessRes.history,
-          messages: msgRes.messages,
-          providerConfig: cfgRes.config,
-          mcpSnippet: cfgRes.mcpSnippet,
-          activeReviewTxId: pendingTx?.id ?? null,
-          engineConnected: true,
+          session: sess.session,
+          savedSessions: saved.sessions ?? [],
           loading: false,
-          ...defaults,
+          connection: 'online',
+          reviewTxId: pending?.id ?? null,
+          playheadBeat: sess.session.loopEnabled ? sess.session.loopStartBeat : 0,
+          playStartBeat: sess.session.loopEnabled ? sess.session.loopStartBeat : 0,
+          ...defaultSelection(sess.session, null, null),
         });
-
-        // Live SSE stream from Tracktion Engine (syncs external MCP agent edits in real time!)
-        if (sseSource) sseSource.close();
-        sseSource = new EventSource('/api/engine/events');
-        sseSource.onopen = () => set({ engineConnected: true });
-        sseSource.onerror = () => {
-          // EventSource auto-reconnects; keep status accurate
-          if (sseSource?.readyState === EventSource.CLOSED) {
-            set({ engineConnected: false });
-          }
-        };
-        sseSource.addEventListener('session_updated', (ev) => {
-          try {
-            const updated: SessionState = JSON.parse((ev as MessageEvent).data);
-            const cur = get().session;
-            if (!cur || updated.revision > cur.revision) {
-              const prevHistoryIds = new Set(get().history.map((h) => h.id));
-              applySessionUpdate(updated);
-              // Refresh history & auto-surface any external MCP agent pending_review edit!
-              apiJson<{ history: TransactionRecord[] }>('/api/engine/history')
-                .then((h) => {
-                  const newestExternalPending = h.history.find(
-                    (tx) =>
-                      tx.actor === 'agent' &&
-                      tx.status === 'pending_review' &&
-                      !prevHistoryIds.has(tx.id)
-                  );
-                  if (newestExternalPending) {
-                    prefetchTransactionAudio(newestExternalPending);
-                    const focusClip =
-                      newestExternalPending.diff.clipsModified[0]?.clipId ||
-                      newestExternalPending.diff.clipsAdded[0]?.clipId ||
-                      get().selectedClipId;
-                    const focusTrack =
-                      newestExternalPending.diff.clipsModified[0]?.trackId ||
-                      newestExternalPending.diff.clipsAdded[0]?.trackId ||
-                      get().selectedTrackId;
-                    set({
-                      history: h.history,
-                      activeReviewTxId: newestExternalPending.id,
-                      auditionMode: 'after',
-                      showDiffOverlay: true,
-                      selectedClipId: focusClip,
-                      selectedTrackId: focusTrack,
-                    });
-                    if (!get().agentBusy) {
-                      get().setToast(
-                        `External Agent edit: ${newestExternalPending.title} (${newestExternalPending.summary})`,
-                        'success'
-                      );
-                    }
-                  } else {
-                    set({ history: h.history });
-                  }
-                })
-                .catch(() => {});
-            }
-          } catch {
-            // ignore malformed event
-          }
-        });
-      } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : 'Failed to connect to Tracktion Engine';
-        set({ loading: false, engineConnected: false });
-        get().setToast(msg, 'error');
+        if (sess.history.some((h) => h.actor === 'agent')) set((s) => ({ agent: { ...s.agent, seen: true } }));
+        onHistory(sess.history, true);
+        audioPlayer.updateLoop(sess.session.loopEnabled, sess.session.loopStartBeat, sess.session.loopEndBeat, sess.session.tempo);
+        connectEvents();
+        void get().fetchCues();
+        setInterval(() => void get().fetchCues(), 2500);
+      } catch (err) {
+        set({ loading: false, connection: 'offline' });
+        get().toast('Cannot reach the Tracktion engine', 'error', { detail: (err as Error).message });
+        setTimeout(() => void get().init(), 3000);
       }
     },
 
     refreshSession: async () => {
-      const res = await apiJson<{ session: SessionState; history: TransactionRecord[] }>('/api/engine/session');
-      const defaults = getSelectedDefaults(res.session, get().selectedTrackId, get().selectedClipId);
-      applySessionUpdate(res.session, { history: res.history, ...defaults });
+      const res = await api<{ session: SessionState; history: TransactionRecord[] }>('/api/engine/session');
+      applySession(res.session);
+      onHistory(res.history);
     },
 
-    selectTrack: (trackId) => {
-      const sess = get().session;
-      const track = sess?.tracks.find((t) => t.id === trackId);
-      const clipId = track?.clips[0]?.id ?? get().selectedClipId;
-      set({ selectedTrackId: trackId, selectedClipId: clipId });
+    refreshHistory: async () => {
+      try {
+        const res = await api<{ history: TransactionRecord[] }>('/api/engine/history');
+        onHistory(res.history);
+      } catch {
+        // transient
+      }
     },
 
-    selectClip: (clipId, openEditor = false) => {
-      const sess = get().session;
-      let trackId = get().selectedTrackId;
-      let foundClip: Clip | undefined;
-      if (sess && clipId) {
-        for (const t of sess.tracks) {
-          const c = t.clips.find((cl) => cl.id === clipId);
-          if (c) {
-            trackId = t.id;
-            foundClip = c;
-            break;
-          }
-        }
+    fetchSavedSessions: async () => {
+      try {
+        const res = await api<{ sessions: SavedSessionInfo[] }>('/api/engine/sessions');
+        set({ savedSessions: res.sessions ?? [] });
+      } catch {
+        // non-fatal
       }
-      const nextTab =
-        openEditor && foundClip
-          ? foundClip.type === 'audio'
-            ? 'audio_editor'
-            : 'piano_roll'
-          : get().bottomTab;
-      set({ selectedClipId: clipId, selectedTrackId: trackId, bottomTab: nextTab });
     },
 
-    setBottomTab: (tab) => set({ bottomTab: tab }),
-    setRightPanelTab: (tab) => set({ rightPanelTab: tab }),
-    setRightPanelOpen: (open) => set({ rightPanelOpen: open }),
-    setPixelsPerBeat: (px) => set({ pixelsPerBeat: Math.max(20, Math.min(120, px)) }),
-    setSnapBeats: (snap) => set({ snapBeats: snap }),
-
-    setActiveReviewTx: (txId) => {
-      const tx = txId ? get().history.find((h) => h.id === txId) : null;
-      prefetchTransactionAudio(tx);
-      set({ activeReviewTxId: txId, auditionMode: txId ? 'after' : 'live' });
-    },
-
-    setShowDiffOverlay: (show) => set({ showDiffOverlay: show }),
-
-    loopTransactionRange: async (txId) => {
-      const state = get();
-      const sess = state.session;
-      const tx = state.history.find((h) => h.id === txId);
-      if (!sess || !tx) return;
-
-      const bpb = Math.max(1, sess.timeSigNumerator || 4);
-      let minBeat = Infinity;
-      let maxBeat = -Infinity;
-
-      // Inspect added clips
-      for (const c of tx.diff.clipsAdded) {
-        minBeat = Math.min(minBeat, c.startBeat);
-        maxBeat = Math.max(maxBeat, c.startBeat + c.lengthBeats);
-      }
-
-      // Inspect modified clips (and their modified notes)
-      for (const mc of tx.diff.clipsModified) {
-        const liveClip = sess.tracks.flatMap((t) => t.clips).find((c) => c.id === mc.clipId);
-        if (liveClip) {
-          const touchedNotes = [
-            ...mc.notesAdded,
-            ...mc.notesRemoved,
-            ...mc.notesModified.map((m) => m.after),
-          ];
-          if (touchedNotes.length > 0) {
-            for (const n of touchedNotes) {
-              minBeat = Math.min(minBeat, liveClip.startBeat + n.startBeat);
-              maxBeat = Math.max(maxBeat, liveClip.startBeat + n.startBeat + n.lengthBeats);
-            }
-          } else {
-            minBeat = Math.min(minBeat, liveClip.startBeat);
-            maxBeat = Math.max(maxBeat, liveClip.startBeat + liveClip.lengthBeats);
-          }
-        }
-      }
-
-      if (!Number.isFinite(minBeat) || !Number.isFinite(maxBeat) || maxBeat <= minBeat) {
-        minBeat = 0;
-        maxBeat = Math.max(bpb * 2, sess.lengthBeats);
-      }
-
-      // Snap to clean bar boundaries for musical A/B looping
-      const loopStart = Math.max(0, Math.floor(minBeat / bpb) * bpb);
-      const loopEnd = Math.max(loopStart + bpb, Math.ceil(maxBeat / bpb) * bpb);
-
-      await get().setLoop(true, loopStart, loopEnd);
-      set({ playheadBeat: loopStart, activeReviewTxId: txId });
-      get().setToast(
-        `Looping changed passage: Bars ${loopStart / bpb + 1}–${loopEnd / bpb}`,
-        'info'
+    // ---------------------------------------------------------------- UI
+    toast: (text, kind = 'info', opts = {}) => {
+      const id = ++toastSeq;
+      set((s) => ({ toasts: [...s.toasts.slice(-3), { id, text, kind, ...opts }] }));
+      const ttl = kind === 'error' ? 6500 : kind === 'agent' ? 8000 : 3200;
+      toastTimers.set(
+        id,
+        setTimeout(() => get().dismissToast(id), ttl)
       );
     },
+    dismissToast: (id) => {
+      const t = toastTimers.get(id);
+      if (t) clearTimeout(t);
+      toastTimers.delete(id);
+      set((s) => ({ toasts: s.toasts.filter((x) => x.id !== id) }));
+    },
+    openContextMenu: (x, y, items) => set({ contextMenu: { x, y, items } }),
+    closeContextMenu: () => set({ contextMenu: null }),
+    openPrompt: (p) => set({ prompt: p }),
+    closePrompt: () => set({ prompt: null }),
+    openSettings: (section) => set({ settingsOpen: true, settingsSection: section ?? get().settingsSection }),
+    closeSettings: () => set({ settingsOpen: false }),
+    setNewSessionOpen: (open) => set({ newSessionOpen: open }),
+    setDockTab: (tab) => {
+      set({ dockTab: tab });
+      if (!useSettings.getState().dockOpen) useSettings.getState().set('dockOpen', true);
+    },
+    setRailTab: (tab) => set({ railTab: tab }),
+    setMark: (mark) => set({ mark }),
+    setRecording: (v) => set({ recording: v }),
+    fetchCues: async () => {
+      try {
+        const res = await api<{ cues: Cue[] }>('/api/cues?all=1');
+        const prev = new Map(get().cues.map((c) => [c.id, c.status]));
+        for (const c of res.cues) {
+          const was = prev.get(c.id);
+          if (was && was !== c.status && c.status === 'done') {
+            get().toast('Agent resolved a cue', 'agent', { detail: c.agentNote || c.text });
+          }
+        }
+        set({ cues: res.cues });
+      } catch {
+        // server unavailable
+      }
+    },
+    addCue: async (cue) => {
+      try {
+        await api('/api/cues', { method: 'POST', ...json(cue) });
+        await get().fetchCues();
+        set({ mark: null, railTab: 'cues' });
+      } catch (err) {
+        get().toast('Could not save cue', 'error', { detail: (err as Error).message });
+      }
+    },
+    updateCue: async (id, patch) => {
+      await api(`/api/cues/${enc(id)}`, { method: 'PATCH', ...json(patch) }).catch(() => {});
+      await get().fetchCues();
+    },
+    deleteCue: async (id) => {
+      await api(`/api/cues/${enc(id)}`, { method: 'DELETE' }).catch(() => {});
+      await get().fetchCues();
+    },
+    setFocusArea: (area) => {
+      if (get().focusArea !== area) set({ focusArea: area });
+    },
 
-    togglePlay: async () => {
-      const state = get();
-      if (state.isPlaying) {
-        audioPlayer.stop();
+    // ---------------------------------------------------------------- selection
+    selectTrack: (trackId) => {
+      const track = get().session?.tracks.find((t) => t.id === trackId);
+      const keepClip = track?.clips.some((c) => c.id === get().selectedClipId);
+      set({
+        selectedTrackId: trackId,
+        selectedClipId: keepClip ? get().selectedClipId : (track?.clips[0]?.id ?? get().selectedClipId),
+        selectedNoteIds: keepClip ? get().selectedNoteIds : [],
+      });
+    },
+    selectClip: (clipId, opts = {}) => {
+      const clip = findClip(get().session, clipId);
+      set({
+        selectedClipId: clipId,
+        selectedTrackId: clip?.trackId ?? get().selectedTrackId,
+        selectedNoteIds: clipId === get().selectedClipId ? get().selectedNoteIds : [],
+      });
+      if (opts.openEditor && clip) {
+        get().setDockTab('editor');
+      }
+    },
+    setSelectedNotes: (ids) => set({ selectedNoteIds: ids }),
+
+    // ---------------------------------------------------------------- transport
+    play: async (fromBeat) => {
+      const start = fromBeat ?? get().playheadBeat;
+      const opts = playOptions(start);
+      if (!opts) return;
+      set({ isRendering: !audioPlayer.isCached(opts.cacheKey), playStartBeat: start });
+      try {
+        await audioPlayer.play(opts);
+        set({ isPlaying: true });
+      } catch (err) {
         set({ isPlaying: false });
+        get().toast('Playback failed', 'error', { detail: (err as Error).message });
+      } finally {
+        set({ isRendering: false });
+      }
+    },
+    stop: () => {
+      audioPlayer.stop();
+      set({ isPlaying: false, playheadBeat: get().playStartBeat });
+    },
+    togglePlay: async () => {
+      if (get().isPlaying) get().stop();
+      else await get().play();
+    },
+    seek: (beat) => {
+      const b = Math.max(0, beat);
+      set({ playheadBeat: b, playStartBeat: b });
+      if (get().isPlaying) void get().play(b);
+    },
+    returnToStart: () => {
+      const s = get().session;
+      const target = s?.loopEnabled && get().playheadBeat > s.loopStartBeat + 0.01 ? s.loopStartBeat : 0;
+      get().seek(target);
+    },
+    previewNote: (trackId, pitch, velocity = 100) => {
+      void audioPlayer.previewNote(trackId, pitch, velocity);
+    },
+
+    // ---------------------------------------------------------------- review
+    focusReview: (txId) => {
+      const tx = txId ? get().history.find((h) => h.id === txId) : null;
+      prefetchTx(tx);
+      const focus = tx ? primaryClip(tx) : null;
+      set({
+        reviewTxId: txId,
+        railTab: txId ? 'review' : get().railTab,
+        auditionMode: txId ? get().auditionMode : 'live',
+        ...(focus ? { selectedClipId: focus.clipId, selectedTrackId: focus.trackId, selectedNoteIds: [] } : {}),
+      });
+      if (txId && !useSettings.getState().railOpen) useSettings.getState().set('railOpen', true);
+      if (!txId && get().isPlaying) void hotSwap();
+    },
+    setAuditionMode: async (mode, txId) => {
+      const target = txId ?? get().reviewTxId;
+      const tx = target ? get().history.find((h) => h.id === target) : null;
+      if (mode !== 'live' && !txAudio(tx, mode)) {
+        get().toast(`No ${mode === 'before' ? 'A (before)' : 'B (after)'} render for this change`, 'info', {
+          detail: 'Single edits are not rendered. Agents get A/B audio by grouping edits in a transaction.',
+        });
         return;
       }
-      const sess = state.session;
-      if (!sess) return;
-
-      let url = `/api/engine/audio/mix?rev=${sess.audioRevision}`;
-      let cacheKey = `mix:${sess.audioRevision}`;
-      if (state.auditionMode !== 'live' && state.activeReviewTxId) {
-        url = `/api/engine/audio/transactions/${encodeURIComponent(state.activeReviewTxId)}/${state.auditionMode}`;
-        cacheKey = `tx:${state.activeReviewTxId}:${state.auditionMode}`;
+      prefetchTx(tx);
+      set({ auditionMode: mode, reviewTxId: target });
+      await hotSwap();
+    },
+    auditionTransaction: async (txId, mode) => {
+      await get().setAuditionMode(mode, txId);
+      if (!get().isPlaying && get().auditionMode === mode) {
+        const range = touchedRange(get().history.find((h) => h.id === txId), get().session);
+        await get().play(range && !get().session?.loopEnabled ? range.start : undefined);
       }
-
-      set({ isRenderingAudio: !audioPlayer.isCached(cacheKey) });
+    },
+    loopTransaction: async (txId) => {
+      const s = get();
+      const range = touchedRange(
+        s.history.find((h) => h.id === txId),
+        s.session
+      );
+      if (!range || !s.session) {
+        get().toast('This change has no timeline range to loop', 'info');
+        return;
+      }
+      await get().setLoop(true, range.start, range.end);
+      set({ reviewTxId: txId });
+      get().seek(range.start);
+      get().toast(`Looping ${barRangeLabel(range.start, range.end, s.session.timeSigNumerator)}`, 'info');
+    },
+    acceptTransaction: async (txId) => {
       try {
-        await audioPlayer.play({
-          url,
-          cacheKey,
-          startBeat: state.playheadBeat,
-          bpm: sess.tempo,
-          loopEnabled: sess.loopEnabled,
-          loopStartBeat: sess.loopStartBeat,
-          loopEndBeat: sess.loopEndBeat,
-          onBeat: (beat) => set({ playheadBeat: beat }),
-          onStop: () => set({ isPlaying: false }),
+        const res = await api<{ history: TransactionRecord[] }>(`/api/engine/transactions/${enc(txId)}/accept`, {
+          method: 'POST',
+          body: '{}',
         });
-        set({ isPlaying: true, isRenderingAudio: false });
-      } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : String(err);
-        set({ isPlaying: false, isRenderingAudio: false });
-        get().setToast(`Playback error: ${msg}`, 'error');
-      }
-    },
-
-    stopPlayback: () => {
-      audioPlayer.stop();
-      set({ isPlaying: false, playheadBeat: get().session?.loopStartBeat ?? 0 });
-    },
-
-    seekBeat: (beat) => {
-      const clamped = Math.max(0, beat);
-      set({ playheadBeat: clamped });
-      const state = get();
-      if (state.isPlaying && state.session) {
-        const sess = state.session;
-        let url = `/api/engine/audio/mix?rev=${sess.audioRevision}`;
-        let cacheKey = `mix:${sess.audioRevision}`;
-        if (state.auditionMode !== 'live' && state.activeReviewTxId) {
-          url = `/api/engine/audio/transactions/${encodeURIComponent(state.activeReviewTxId)}/${state.auditionMode}`;
-          cacheKey = `tx:${state.activeReviewTxId}:${state.auditionMode}`;
+        const nextPending = res.history.find((h) => h.status === 'pending_review' && h.id !== txId);
+        onHistory(res.history);
+        if (get().reviewTxId === txId) {
+          set({ reviewTxId: nextPending?.id ?? null, auditionMode: 'live' });
+          if (get().isPlaying) void hotSwap();
         }
-        audioPlayer
-          .play({
-            url,
-            cacheKey,
-            startBeat: clamped,
-            bpm: sess.tempo,
-            loopEnabled: sess.loopEnabled,
-            loopStartBeat: sess.loopStartBeat,
-            loopEndBeat: sess.loopEndBeat,
-            onBeat: (b) => set({ playheadBeat: b }),
-            onStop: () => set({ isPlaying: false }),
-          })
-          .catch(() => {});
+        get().toast('Kept', 'success');
+      } catch (err) {
+        get().toast('Could not keep change', 'error', { detail: (err as Error).message });
       }
     },
-
-    setAuditionMode: async (mode, txId) => {
-      const targetTxId = txId ?? get().activeReviewTxId;
-      const tx = targetTxId ? get().history.find((h) => h.id === targetTxId) : null;
-      prefetchTransactionAudio(tx);
-      set({ auditionMode: mode, activeReviewTxId: targetTxId });
-
-      const state = get();
-      if (!state.isPlaying || !state.session) return;
-      const sess = state.session;
-
-      let url = `/api/engine/audio/mix?rev=${sess.audioRevision}`;
-      let cacheKey = `mix:${sess.audioRevision}`;
-      if (mode !== 'live' && targetTxId) {
-        url = `/api/engine/audio/transactions/${encodeURIComponent(targetTxId)}/${mode}`;
-        cacheKey = `tx:${targetTxId}:${mode}`;
-      }
-
-      set({ isRenderingAudio: !audioPlayer.isCached(cacheKey) });
+    revertTransaction: async (txId) => {
+      localPending++;
       try {
-        await audioPlayer.hotSwap({
-          url,
-          cacheKey,
-          startBeat: state.playheadBeat,
-          bpm: sess.tempo,
-          loopEnabled: sess.loopEnabled,
-          loopStartBeat: sess.loopStartBeat,
-          loopEndBeat: sess.loopEndBeat,
-          onBeat: (beat) => set({ playheadBeat: beat }),
-          onStop: () => set({ isPlaying: false }),
-        });
-      } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : String(err);
-        get().setToast(`A/B audition error: ${msg}`, 'error');
+        const res = await api<{ session: SessionState; history: TransactionRecord[] }>(
+          `/api/engine/transactions/${enc(txId)}/revert`,
+          { method: 'POST', body: '{}' }
+        );
+        rememberOwn(res.session.revision);
+        const nextPending = res.history.find((h) => h.status === 'pending_review' && h.id !== txId);
+        applySession(res.session, { reviewTxId: nextPending?.id ?? null, auditionMode: 'live' });
+        onHistory(res.history);
+        get().toast('Reverted', 'info', { detail: 'Undo restores it if you change your mind.' });
+      } catch (err) {
+        get().toast('Could not revert', 'error', { detail: (err as Error).message });
       } finally {
-        set({ isRenderingAudio: false });
+        setTimeout(() => {
+          localPending = Math.max(0, localPending - 1);
+        }, 250);
       }
     },
 
-    previewNote: (trackId, pitch, velocity = 100) => {
-      audioPlayer.previewNote(trackId, pitch, velocity);
-    },
-
-    // Session & Transport Mutations
+    // ---------------------------------------------------------------- session
     setTempo: async (bpm) => {
-      const res = await apiJson<{ session: SessionState }>('/api/engine/session', {
-        method: 'PATCH',
-        body: JSON.stringify({ tempo: bpm, actor: 'musician' }),
-      });
-      const hist = await apiJson<{ history: TransactionRecord[] }>('/api/engine/history');
-      applySessionUpdate(res.session, { history: hist.history });
+      await mutate(() =>
+        api<{ session: SessionState }>('/api/engine/session', { method: 'PATCH', ...json({ tempo: bpm, actor: 'musician' }) })
+      );
     },
-
-    setTimeSignature: async (numerator, denominator) => {
-      const res = await apiJson<{ session: SessionState }>('/api/engine/session', {
-        method: 'PATCH',
-        body: JSON.stringify({ timeSigNumerator: numerator, timeSigDenominator: denominator, actor: 'musician' }),
-      });
-      applySessionUpdate(res.session);
+    setTimeSignature: async (n, d) => {
+      await mutate(() =>
+        api<{ session: SessionState }>('/api/engine/session', {
+          method: 'PATCH',
+          ...json({ timeSigNumerator: n, timeSigDenominator: d, actor: 'musician' }),
+        })
+      );
     },
-
-    setKey: async (keyRoot, keyScale) => {
-      const res = await apiJson<{ session: SessionState }>('/api/engine/session', {
-        method: 'PATCH',
-        body: JSON.stringify({ keyRoot, keyScale, actor: 'musician' }),
-      });
-      applySessionUpdate(res.session);
+    setKey: async (root, scale) => {
+      await mutate(() =>
+        api<{ session: SessionState }>('/api/engine/session', {
+          method: 'PATCH',
+          ...json({ keyRoot: root, keyScale: scale, actor: 'musician' }),
+        })
+      );
     },
-
-    setLoop: async (enabled, startBeat, endBeat) => {
-      const safeStart = Math.max(0, startBeat);
-      const safeEnd = Math.max(safeStart + 1, endBeat);
-      audioPlayer.updateLoop(enabled, safeStart, safeEnd, get().session?.tempo);
-      const res = await apiJson<{ session: SessionState }>('/api/engine/session', {
-        method: 'PATCH',
-        body: JSON.stringify({ loopEnabled: enabled, loopStartBeat: safeStart, loopEndBeat: safeEnd }),
-      });
-      set({ session: res.session });
+    setLoop: async (enabled, start, end) => {
+      const s0 = Math.max(0, start);
+      const e0 = Math.max(s0 + 0.25, end);
+      audioPlayer.updateLoop(enabled, s0, e0, get().session?.tempo);
+      const cur = get().session;
+      if (cur) set({ session: { ...cur, loopEnabled: enabled, loopStartBeat: s0, loopEndBeat: e0 } });
+      await mutate(
+        () =>
+          api<{ session: SessionState }>('/api/engine/session', {
+            method: 'PATCH',
+            ...json({ loopEnabled: enabled, loopStartBeat: s0, loopEndBeat: e0 }),
+          }),
+        { history: false }
+      );
     },
-
+    toggleLoop: async () => {
+      const s = get().session;
+      if (!s) return;
+      await get().setLoop(!s.loopEnabled, s.loopStartBeat, s.loopEndBeat);
+    },
     setMasterMix: async (volumeDb, pan) => {
-      const res = await apiJson<{ session: SessionState }>('/api/engine/session', {
-        method: 'PATCH',
-        body: JSON.stringify({ masterVolumeDb: volumeDb, masterPan: pan, actor: 'musician' }),
-      });
-      applySessionUpdate(res.session);
+      await mutate(() =>
+        api<{ session: SessionState }>('/api/engine/session', {
+          method: 'PATCH',
+          ...json({ masterVolumeDb: volumeDb, masterPan: pan, actor: 'musician' }),
+        })
+      );
     },
-
     loadTemplate: async (template) => {
-      audioPlayer.stop();
-      audioPlayer.invalidatePreviewCache();
-      set({ isPlaying: false, playheadBeat: 0, activeReviewTxId: null, auditionMode: 'live' });
-      const res = await apiJson<{ session: SessionState }>('/api/engine/session/template', {
-        method: 'POST',
-        body: JSON.stringify({ template }),
-      });
-      const hist = await apiJson<{ history: TransactionRecord[] }>('/api/engine/history');
-      const defaults = getSelectedDefaults(res.session, null, null);
-      set({ session: res.session, history: hist.history, ...defaults });
-      get().setToast(`Loaded template: ${res.session.name}`, 'success');
-    },
-
-    loadSavedSession: async (filePath) => {
-      audioPlayer.stop();
-      audioPlayer.invalidatePreviewCache();
-      set({ isPlaying: false, playheadBeat: 0, activeReviewTxId: null, auditionMode: 'live' });
-      const res = await apiJson<{ session: SessionState }>('/api/engine/session/load', {
-        method: 'POST',
-        body: JSON.stringify({ filePath }),
-      });
-      const hist = await apiJson<{ history: TransactionRecord[] }>('/api/engine/history');
-      const defaults = getSelectedDefaults(res.session, null, null);
-      set({ session: res.session, history: hist.history, ...defaults });
-      get().setToast(`Opened .tracktionedit: ${res.session.name}`, 'success');
-    },
-
-    newSession: async (name, tempo, keyRoot, keyScale) => {
-      audioPlayer.stop();
-      audioPlayer.invalidatePreviewCache();
-      set({ isPlaying: false, playheadBeat: 0, activeReviewTxId: null, auditionMode: 'live' });
-      const res = await apiJson<{ session: SessionState }>('/api/engine/session/new', {
-        method: 'POST',
-        body: JSON.stringify({ name, tempo, keyRoot, keyScale }),
-      });
-      set({ session: res.session, history: [], selectedTrackId: null, selectedClipId: null });
-      get().setToast(`Created session "${name}"`, 'success');
-    },
-
-    saveSession: async () => {
-      const res = await apiJson<{ filePath: string; session: SessionState }>('/api/engine/session/save', {
-        method: 'POST',
-        body: '{}',
-      });
-      set({ session: res.session });
-      await get().fetchSavedSessions();
-      get().setToast(`Saved .tracktionedit to ${res.filePath.split('/').pop()}`, 'success');
-    },
-
-    undo: async () => {
-      const res = await apiJson<{ session: SessionState; history: TransactionRecord[] }>('/api/engine/undo', {
-        method: 'POST',
-        body: '{}',
-      });
-      const defaults = getSelectedDefaults(res.session, get().selectedTrackId, get().selectedClipId);
-      applySessionUpdate(res.session, { history: res.history, auditionMode: 'live', ...defaults });
-      get().setToast('Undid last change', 'info');
-    },
-
-    redo: async () => {
-      const res = await apiJson<{ session: SessionState; history: TransactionRecord[] }>('/api/engine/redo', {
-        method: 'POST',
-        body: '{}',
-      });
-      const defaults = getSelectedDefaults(res.session, get().selectedTrackId, get().selectedClipId);
-      applySessionUpdate(res.session, { history: res.history, auditionMode: 'live', ...defaults });
-      get().setToast('Redid change', 'info');
-    },
-
-    addTrack: async (name, type, preset) => {
-      const res = await apiJson<{ track: Track; session: SessionState }>('/api/engine/tracks', {
-        method: 'POST',
-        body: JSON.stringify({ name, type, instrumentPreset: preset, actor: 'musician' }),
-      });
-      const hist = await apiJson<{ history: TransactionRecord[] }>('/api/engine/history');
-      applySessionUpdate(res.session, { history: hist.history, selectedTrackId: res.track.id });
-    },
-
-    updateTrack: async (trackId, patch) => {
-      if ('instrumentPreset' in patch) {
-        audioPlayer.invalidatePreviewCache(trackId);
+      resetPlaybackForNewSession();
+      const res = await mutate(() =>
+        api<{ session: SessionState }>('/api/engine/session/template', { method: 'POST', ...json({ template }) })
+      );
+      if (res?.session) {
+        set(defaultSelection(res.session, null, null));
+        get().toast(`Opened “${res.session.name}”`, 'success');
       }
-      const res = await apiJson<{ session: SessionState }>(`/api/engine/tracks/${encodeURIComponent(trackId)}`, {
-        method: 'PATCH',
-        body: JSON.stringify({ ...patch, actor: 'musician' }),
-      });
-      applySessionUpdate(res.session);
+    },
+    loadSavedSession: async (filePath) => {
+      resetPlaybackForNewSession();
+      const res = await mutate(() =>
+        api<{ session: SessionState }>('/api/engine/session/load', { method: 'POST', ...json({ filePath }) })
+      );
+      if (res?.session) {
+        set(defaultSelection(res.session, null, null));
+        get().toast(`Opened “${res.session.name}”`, 'success');
+      }
+    },
+    newSession: async (name, tempo, keyRoot, keyScale) => {
+      resetPlaybackForNewSession();
+      const res = await mutate(() =>
+        api<{ session: SessionState }>('/api/engine/session/new', { method: 'POST', ...json({ name, tempo, keyRoot, keyScale }) })
+      );
+      if (res?.session) get().toast(`Created “${name}”`, 'success');
+    },
+    saveSession: async () => {
+      const res = await mutate(
+        () => api<{ filePath: string; session: SessionState }>('/api/engine/session/save', { method: 'POST', body: '{}' }),
+        { history: false, error: 'Save failed' }
+      );
+      if (res) {
+        await get().fetchSavedSessions();
+        get().toast('Saved', 'success', { detail: res.filePath.split('/').pop() });
+      }
+    },
+    exportMix: () => {
+      const name = (get().session?.name ?? 'amartrack-mix').replace(/[^\w.-]+/g, '_');
+      const a = document.createElement('a');
+      a.href = `/api/engine/audio/export?name=${enc(name)}`;
+      a.download = `${name}.wav`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      get().toast('Rendering mixdown…', 'info', { detail: 'Your browser will download the WAV when it is ready.' });
+    },
+    undo: async () => {
+      if (!get().session?.canUndo) return;
+      const res = await mutate(
+        () => api<{ session: SessionState; history: TransactionRecord[] }>('/api/engine/undo', { method: 'POST', body: '{}' }),
+        { error: 'Nothing to undo' }
+      );
+      if (res) set({ auditionMode: 'live' });
+    },
+    redo: async () => {
+      if (!get().session?.canRedo) return;
+      const res = await mutate(
+        () => api<{ session: SessionState; history: TransactionRecord[] }>('/api/engine/redo', { method: 'POST', body: '{}' }),
+        { error: 'Nothing to redo' }
+      );
+      if (res) set({ auditionMode: 'live' });
     },
 
+    // ---------------------------------------------------------------- tracks
+    addTrack: async (name, type, preset) => {
+      await mutate(
+        () =>
+          api<{ track: Track; session: SessionState }>('/api/engine/tracks', {
+            method: 'POST',
+            ...json({ name, type, instrumentPreset: preset, actor: 'musician' }),
+          }),
+        { extra: (r) => ({ selectedTrackId: r.track.id }) }
+      );
+    },
+    updateTrack: async (trackId, patch) => {
+      if ('instrumentPreset' in patch) audioPlayer.invalidatePreviewCache(trackId);
+      await mutate(() =>
+        api<{ session: SessionState }>(`/api/engine/tracks/${enc(trackId)}`, {
+          method: 'PATCH',
+          ...json({ ...patch, actor: 'musician' }),
+        })
+      );
+    },
     deleteTrack: async (trackId) => {
       audioPlayer.invalidatePreviewCache(trackId);
-      const res = await apiJson<{ session: SessionState }>(
-        `/api/engine/tracks/${encodeURIComponent(trackId)}?actor=musician`,
-        { method: 'DELETE' }
+      await mutate(() =>
+        api<{ session: SessionState }>(`/api/engine/tracks/${enc(trackId)}?actor=musician`, { method: 'DELETE' })
       );
-      const hist = await apiJson<{ history: TransactionRecord[] }>('/api/engine/history');
-      const defaults = getSelectedDefaults(res.session, get().selectedTrackId, get().selectedClipId);
-      applySessionUpdate(res.session, { history: hist.history, ...defaults });
     },
 
+    // ---------------------------------------------------------------- clips
     addMidiClip: async (trackId, name, startBeat, lengthBeats) => {
-      const res = await apiJson<{ clip: Clip; session: SessionState }>(
-        `/api/engine/tracks/${encodeURIComponent(trackId)}/clips/midi`,
-        {
-          method: 'POST',
-          body: JSON.stringify({ name, startBeat, lengthBeats, notes: [], actor: 'musician' }),
-        }
+      await mutate(
+        () =>
+          api<{ clip: Clip; session: SessionState }>(`/api/engine/tracks/${enc(trackId)}/clips/midi`, {
+            method: 'POST',
+            ...json({ name, startBeat, lengthBeats, notes: [], actor: 'musician' }),
+          }),
+        { extra: (r) => ({ selectedTrackId: trackId, selectedClipId: r.clip.id, selectedNoteIds: [] }) }
       );
-      const hist = await apiJson<{ history: TransactionRecord[] }>('/api/engine/history');
-      applySessionUpdate(res.session, {
-        history: hist.history,
-        selectedTrackId: trackId,
-        selectedClipId: res.clip.id,
-        bottomTab: 'piano_roll',
-      });
     },
-
-    generateAudioClip: async (trackId, style, startBeat, bars) => {
-      const res = await apiJson<{ clip: Clip; session: SessionState }>(
-        `/api/engine/tracks/${encodeURIComponent(trackId)}/clips/audio`,
-        {
-          method: 'POST',
-          body: JSON.stringify({ generateStyle: style, startBeat, bars, actor: 'musician' }),
-        }
-      );
-      const hist = await apiJson<{ history: TransactionRecord[] }>('/api/engine/history');
-      applySessionUpdate(res.session, {
-        history: hist.history,
-        selectedTrackId: trackId,
-        selectedClipId: res.clip.id,
-        bottomTab: 'audio_editor',
-      });
-      get().setToast(`Generated audio clip: ${res.clip.name}`, 'success');
-    },
-
     uploadAudioFile: async (file, trackId, startBeat = 0) => {
       const fd = new FormData();
       fd.append('file', file);
       if (trackId) fd.append('trackId', trackId);
       fd.append('startBeat', String(startBeat));
       fd.append('name', file.name.replace(/\.[^.]+$/, ''));
-
-      const res = await fetch('/api/audio/upload', { method: 'POST', body: fd });
-      const data = await res.json();
-      if (!res.ok || data.ok === false) {
-        get().setToast(data.error || 'Upload failed', 'error');
-        return;
-      }
-      const hist = await apiJson<{ history: TransactionRecord[] }>('/api/engine/history');
-      applySessionUpdate(data.session, {
-        history: hist.history,
-        selectedClipId: data.clip?.id ?? get().selectedClipId,
-        bottomTab: 'audio_editor',
-      });
-      get().setToast(`Imported audio "${file.name}" into Tracktion Engine`, 'success');
+      get().toast(`Importing ${file.name}…`, 'info');
+      const res = await mutate(
+        () => api<{ clip?: Clip; session: SessionState }>('/api/audio/upload', { method: 'POST', body: fd }),
+        { extra: (r) => (r.clip ? { selectedClipId: r.clip.id, selectedTrackId: r.clip.trackId } : {}), error: 'Import failed' }
+      );
+      if (res) get().toast(`Imported ${file.name}`, 'success');
     },
-
     updateClip: async (clipId, patch) => {
-      const res = await apiJson<{ session: SessionState }>(`/api/engine/clips/${encodeURIComponent(clipId)}`, {
-        method: 'PATCH',
-        body: JSON.stringify({ ...patch, actor: 'musician' }),
-      });
-      applySessionUpdate(res.session);
+      const res = await mutate(() =>
+        api<{ session: SessionState }>(`/api/engine/clips/${enc(clipId)}`, {
+          method: 'PATCH',
+          ...json({ ...patch, actor: 'musician' }),
+        })
+      );
+      return res !== null;
     },
-
-    splitClipAtPlayhead: async (clipId) => {
-      const beat = get().playheadBeat;
-      try {
-        const res = await apiJson<{ session: SessionState }>(
-          `/api/engine/clips/${encodeURIComponent(clipId)}/split`,
-          {
+    splitClip: async (clipId, beat) => {
+      const at = beat ?? get().playheadBeat;
+      await mutate(
+        () =>
+          api<{ session: SessionState }>(`/api/engine/clips/${enc(clipId)}/split`, {
             method: 'POST',
-            body: JSON.stringify({ splitBeat: beat, actor: 'musician' }),
-          }
-        );
-        const hist = await apiJson<{ history: TransactionRecord[] }>('/api/engine/history');
-        applySessionUpdate(res.session, { history: hist.history });
-        get().setToast(`Split clip at beat ${beat.toFixed(2)}`, 'success');
-      } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : 'Move playhead inside the clip to split';
-        get().setToast(msg, 'error');
-      }
+            ...json({ splitBeat: at, actor: 'musician' }),
+          }),
+        { error: 'Place the playhead inside the clip to split it' }
+      );
     },
-
     duplicateClip: async (clipId) => {
-      const res = await apiJson<{ clip: Clip; session: SessionState }>(
-        `/api/engine/clips/${encodeURIComponent(clipId)}/duplicate`,
-        { method: 'POST', body: JSON.stringify({ actor: 'musician' }) }
+      await mutate(
+        () =>
+          api<{ clip: Clip; session: SessionState }>(`/api/engine/clips/${enc(clipId)}/duplicate`, {
+            method: 'POST',
+            ...json({ actor: 'musician' }),
+          }),
+        { extra: (r) => ({ selectedClipId: r.clip.id, selectedNoteIds: [] }) }
       );
-      const hist = await apiJson<{ history: TransactionRecord[] }>('/api/engine/history');
-      applySessionUpdate(res.session, { history: hist.history, selectedClipId: res.clip.id });
     },
-
     deleteClip: async (clipId) => {
-      const res = await apiJson<{ session: SessionState }>(
-        `/api/engine/clips/${encodeURIComponent(clipId)}?actor=musician`,
-        { method: 'DELETE' }
+      await mutate(() =>
+        api<{ session: SessionState }>(`/api/engine/clips/${enc(clipId)}?actor=musician`, { method: 'DELETE' })
       );
-      const hist = await apiJson<{ history: TransactionRecord[] }>('/api/engine/history');
-      const defaults = getSelectedDefaults(res.session, get().selectedTrackId, get().selectedClipId);
-      applySessionUpdate(res.session, { history: hist.history, ...defaults });
     },
 
-    addNote: async (clipId, note) => {
-      const res = await apiJson<{ session: SessionState }>(`/api/engine/clips/${encodeURIComponent(clipId)}/notes`, {
-        method: 'POST',
-        body: JSON.stringify({ notes: [note], actor: 'musician' }),
-      });
-      applySessionUpdate(res.session);
+    // ---------------------------------------------------------------- notes
+    addNotes: async (clipId, notes) => {
+      const res = await mutate(
+        () =>
+          api<{ noteIds: string[]; session: SessionState }>(`/api/engine/clips/${enc(clipId)}/notes`, {
+            method: 'POST',
+            ...json({ notes, actor: 'musician' }),
+          }),
+        { extra: (r) => ({ selectedNoteIds: r.noteIds ?? [] }) }
+      );
+      return res?.noteIds ?? [];
     },
-
     updateNote: async (clipId, noteId, patch) => {
-      const res = await apiJson<{ session: SessionState }>(
-        `/api/engine/clips/${encodeURIComponent(clipId)}/notes/${encodeURIComponent(noteId)}`,
-        { method: 'PATCH', body: JSON.stringify({ ...patch, actor: 'musician' }) }
+      await mutate(() =>
+        api<{ session: SessionState }>(`/api/engine/clips/${enc(clipId)}/notes/${enc(noteId)}`, {
+          method: 'PATCH',
+          ...json({ ...patch, actor: 'musician' }),
+        })
       );
-      applySessionUpdate(res.session);
     },
-
+    replaceNotes: async (clipId, notes, reselect) => {
+      await mutate(
+        () =>
+          api<{ session: SessionState }>(`/api/engine/clips/${enc(clipId)}/notes`, {
+            method: 'PUT',
+            ...json({ notes: notes.map(({ pitch, startBeat, lengthBeats, velocity }) => ({ pitch, startBeat, lengthBeats, velocity })), actor: 'musician' }),
+          }),
+        {
+          extra: (r) => {
+            if (!reselect?.length) return { selectedNoteIds: [] };
+            const clip = findClip(r.session ?? null, clipId);
+            const ids: string[] = [];
+            for (const want of reselect) {
+              const hit = clip?.notes?.find(
+                (n) => n.pitch === want.pitch && Math.abs(n.startBeat - want.startBeat) < 0.002 && !ids.includes(n.id)
+              );
+              if (hit) ids.push(hit.id);
+            }
+            return { selectedNoteIds: ids };
+          },
+        }
+      );
+    },
     deleteNotes: async (clipId, noteIds) => {
-      const res = await apiJson<{ session: SessionState }>(
-        `/api/engine/clips/${encodeURIComponent(clipId)}/notes/delete`,
-        { method: 'POST', body: JSON.stringify({ noteIds, actor: 'musician' }) }
+      if (!noteIds.length) return;
+      await mutate(
+        () =>
+          api<{ session: SessionState }>(`/api/engine/clips/${enc(clipId)}/notes/delete`, {
+            method: 'POST',
+            ...json({ noteIds, actor: 'musician' }),
+          }),
+        { extra: () => ({ selectedNoteIds: [] }) }
       );
-      applySessionUpdate(res.session);
     },
-
-    quantizeClip: async (clipId, gridBeats, strength = 1.0) => {
-      const res = await apiJson<{ session: SessionState }>(
-        `/api/engine/clips/${encodeURIComponent(clipId)}/quantize`,
-        { method: 'POST', body: JSON.stringify({ gridBeats, strength, actor: 'musician' }) }
-      );
-      const hist = await apiJson<{ history: TransactionRecord[] }>('/api/engine/history');
-      applySessionUpdate(res.session, { history: hist.history });
-      get().setToast('Quantized MIDI clip', 'success');
-    },
-
-    humanizeClip: async (clipId) => {
-      const res = await apiJson<{ session: SessionState }>(
-        `/api/engine/clips/${encodeURIComponent(clipId)}/humanize`,
-        { method: 'POST', body: JSON.stringify({ timingBeats: 0.03, velocityRange: 12, actor: 'musician' }) }
-      );
-      const hist = await apiJson<{ history: TransactionRecord[] }>('/api/engine/history');
-      applySessionUpdate(res.session, { history: hist.history });
-      get().setToast('Humanized MIDI timing & velocity', 'success');
-    },
-
-    transposeClip: async (clipId, semitones) => {
-      const res = await apiJson<{ session: SessionState }>(
-        `/api/engine/clips/${encodeURIComponent(clipId)}/transpose`,
-        { method: 'POST', body: JSON.stringify({ semitones, actor: 'musician' }) }
-      );
-      const hist = await apiJson<{ history: TransactionRecord[] }>('/api/engine/history');
-      applySessionUpdate(res.session, { history: hist.history });
-      get().setToast(`Transposed ${semitones > 0 ? '+' : ''}${semitones} semitones`, 'info');
-    },
-
-    addPlugin: async (trackId, type) => {
-      const res = await apiJson<{ session: SessionState }>(
-        `/api/engine/tracks/${encodeURIComponent(trackId)}/plugins`,
-        { method: 'POST', body: JSON.stringify({ type, actor: 'musician' }) }
-      );
-      const hist = await apiJson<{ history: TransactionRecord[] }>('/api/engine/history');
-      applySessionUpdate(res.session, { history: hist.history });
-      get().setToast(`Inserted ${type} plugin`, 'success');
-    },
-
-    updatePlugin: async (trackId, pluginId, patch) => {
-      const res = await apiJson<{ session: SessionState }>(
-        `/api/engine/tracks/${encodeURIComponent(trackId)}/plugins/${encodeURIComponent(pluginId)}`,
-        { method: 'PATCH', body: JSON.stringify({ ...patch, actor: 'musician' }) }
-      );
-      applySessionUpdate(res.session);
-    },
-
-    removePlugin: async (trackId, pluginId) => {
-      const res = await apiJson<{ session: SessionState }>(
-        `/api/engine/tracks/${encodeURIComponent(trackId)}/plugins/${encodeURIComponent(pluginId)}?actor=musician`,
-        { method: 'DELETE' }
-      );
-      const hist = await apiJson<{ history: TransactionRecord[] }>('/api/engine/history');
-      applySessionUpdate(res.session, { history: hist.history });
-    },
-
-    addMarker: async (name, beat) => {
-      const res = await apiJson<{ session: SessionState }>('/api/engine/markers', {
-        method: 'POST',
-        body: JSON.stringify({ name, beat, actor: 'musician' }),
-      });
-      set({ session: res.session });
-    },
-
-    deleteMarker: async (markerId) => {
-      const res = await apiJson<{ session: SessionState }>(
-        `/api/engine/markers/${encodeURIComponent(markerId)}?actor=musician`,
-        { method: 'DELETE' }
-      );
-      set({ session: res.session });
-    },
-
-    sendAgentPrompt: async (prompt) => {
-      const trimmed = prompt.trim();
-      if (!trimmed || get().agentBusy) return;
-
-      const optimisticUser: AgentMessage = {
-        id: `tmp_${Date.now()}`,
-        role: 'user',
-        content: trimmed,
-        timestamp: new Date().toISOString(),
-      };
-      set({ agentBusy: true, messages: [...get().messages, optimisticUser] });
-
-      try {
-        const res = await apiJson<{
-          message: AgentMessage;
-          transaction: TransactionRecord | null;
-          session: SessionState;
-          history: TransactionRecord[];
-        }>('/api/agent/chat', {
+    quantizeClip: async (clipId, grid, strength = 1) => {
+      const res = await mutate(() =>
+        api<{ session: SessionState }>(`/api/engine/clips/${enc(clipId)}/quantize`, {
           method: 'POST',
-          body: JSON.stringify({ prompt: trimmed }),
-        });
-
-        const defaults = getSelectedDefaults(res.session, get().selectedTrackId, get().selectedClipId);
-        let focusClipId = defaults.selectedClipId;
-        let focusTrackId = defaults.selectedTrackId;
-        if (res.transaction) {
-          prefetchTransactionAudio(res.transaction);
-          const firstAdded = res.transaction.diff.clipsAdded[0];
-          const firstMod = res.transaction.diff.clipsModified[0];
-          if (firstMod) {
-            focusClipId = firstMod.clipId;
-            focusTrackId = firstMod.trackId;
-          } else if (firstAdded) {
-            focusClipId = firstAdded.clipId;
-            focusTrackId = firstAdded.trackId;
-          }
-        }
-
-        applySessionUpdate(res.session, {
-          agentBusy: false,
-          history: res.history,
-          messages: [...get().messages, res.message],
-          activeReviewTxId: res.transaction?.id ?? get().activeReviewTxId,
-          auditionMode: res.transaction ? 'after' : 'live',
-          showDiffOverlay: true,
-          selectedClipId: focusClipId,
-          selectedTrackId: focusTrackId,
-        });
-
-        if (res.transaction) {
-          get().setToast(`Agent applied: ${res.transaction.summary} — Ready for A/B review`, 'success');
-        }
-      } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : 'Agent request failed';
-        set({ agentBusy: false });
-        get().setToast(msg, 'error');
-      }
-    },
-
-    acceptTransaction: async (txId) => {
-      const res = await apiJson<{ history: TransactionRecord[] }>(
-        `/api/engine/transactions/${encodeURIComponent(txId)}/accept`,
-        { method: 'POST', body: '{}' }
+          ...json({ gridBeats: grid, strength, actor: 'musician' }),
+        })
       );
-      const nextPending = res.history.find((h) => h.status === 'pending_review') || null;
-      set({
-        history: res.history,
-        activeReviewTxId: get().activeReviewTxId === txId ? (nextPending?.id ?? null) : get().activeReviewTxId,
-        auditionMode: 'live',
-      });
-      get().setToast('Kept agent changes', 'success');
+      if (res) get().toast('Quantized', 'success');
     },
-
-    revertTransaction: async (txId) => {
-      audioPlayer.stop();
-      const res = await apiJson<{ session: SessionState; history: TransactionRecord[] }>(
-        `/api/engine/transactions/${encodeURIComponent(txId)}/revert`,
-        { method: 'POST', body: '{}' }
+    humanizeClip: async (clipId) => {
+      const res = await mutate(() =>
+        api<{ session: SessionState }>(`/api/engine/clips/${enc(clipId)}/humanize`, {
+          method: 'POST',
+          ...json({ timingBeats: 0.03, velocityRange: 12, actor: 'musician' }),
+        })
       );
-      const defaults = getSelectedDefaults(res.session, get().selectedTrackId, get().selectedClipId);
-      set({
-        isPlaying: false,
-        session: res.session,
-        history: res.history,
-        activeReviewTxId: null,
-        auditionMode: 'live',
-        ...defaults,
-      });
-      get().setToast('Reverted agent changes cleanly', 'info');
+      if (res) get().toast('Humanized timing and velocity', 'success');
+    },
+    transposeClip: async (clipId, semitones) => {
+      await mutate(() =>
+        api<{ session: SessionState }>(`/api/engine/clips/${enc(clipId)}/transpose`, {
+          method: 'POST',
+          ...json({ semitones, actor: 'musician' }),
+        })
+      );
     },
 
-    updateProviderConfig: async (cfg) => {
-      await apiJson('/api/agent/config', {
-        method: 'POST',
-        body: JSON.stringify(cfg),
-      });
-      const refreshed = await apiJson<{ config: ProviderSettings }>('/api/agent/config');
-      set({ providerConfig: refreshed.config });
-      get().setToast(`Agent provider set to ${refreshed.config.provider}`, 'success');
+    // ---------------------------------------------------------------- devices
+    addPlugin: async (trackId, type) => {
+      await mutate(() =>
+        api<{ session: SessionState }>(`/api/engine/tracks/${enc(trackId)}/plugins`, {
+          method: 'POST',
+          ...json({ type, actor: 'musician' }),
+        })
+      );
+    },
+    updatePlugin: async (trackId, pluginId, patch) => {
+      await mutate(() =>
+        api<{ session: SessionState }>(`/api/engine/tracks/${enc(trackId)}/plugins/${enc(pluginId)}`, {
+          method: 'PATCH',
+          ...json({ ...patch, actor: 'musician' }),
+        })
+      );
+    },
+    removePlugin: async (trackId, pluginId) => {
+      await mutate(() =>
+        api<{ session: SessionState }>(`/api/engine/tracks/${enc(trackId)}/plugins/${enc(pluginId)}?actor=musician`, {
+          method: 'DELETE',
+        })
+      );
+    },
+
+    // ---------------------------------------------------------------- markers
+    addMarker: async (name, beat) => {
+      await mutate(() =>
+        api<{ session: SessionState }>('/api/engine/markers', { method: 'POST', ...json({ name, beat, actor: 'musician' }) })
+      );
+    },
+    deleteMarker: async (markerId) => {
+      await mutate(() =>
+        api<{ session: SessionState }>(`/api/engine/markers/${enc(markerId)}?actor=musician`, { method: 'DELETE' })
+      );
     },
   };
 });
+
+/** Convenience selectors */
+export const usePendingReviews = () =>
+  useStudioStore(useShallow((s) => s.history.filter((h) => h.status === 'pending_review')));
+
+export function useSelectedClip(): Clip | undefined {
+  const session = useStudioStore((s) => s.session);
+  const id = useStudioStore((s) => s.selectedClipId);
+  return findClip(session, id);
+}
+
+export function useReviewTx(): TransactionRecord | undefined {
+  const id = useStudioStore((s) => s.reviewTxId);
+  const history = useStudioStore((s) => s.history);
+  return id ? history.find((h) => h.id === id) : undefined;
+}
