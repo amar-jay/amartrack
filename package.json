@@ -15,6 +15,7 @@
     "mcp": "npm --prefix server run mcp",
     "test:server": "npm --prefix server test",
     "test": "npm run test:engine && npm run test:server",
-    "cli": "node server/dist/cli/main.js"
+    "cli": "node server/dist/cli/amartrack.js",
+    "install:cli": "npm --prefix server run build && npm install -g ./server"
   }
 }

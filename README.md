@@ -16,6 +16,30 @@ Snapshot revert now refuses transactions with subsequent edits. Scripts currentl
 require exclusive session access; transaction grouping does not provide isolation
 from simultaneous UI or other agent writes.
 
+## Install for agents
+
+Agents (Claude Code, Codex, your own scripts) drive Amartrack through one command, `amartrack`.
+
+```bash
+# 1. Install the CLI (from a checkout)
+npm --prefix server install
+npm run install:cli            # builds the server and installs `amartrack` globally
+
+# 2. Start the studio (Docker; reuses an existing container)
+amartrack up                   # web studio http://127.0.0.1:48090, engine http://127.0.0.1:48080
+amartrack doctor               # checks Node, Docker, studio, engine and the cue inbox
+
+# 3. Work
+amartrack inspect
+amartrack cues
+amartrack run ./idea.mjs
+```
+
+`amartrack up` uses the image `amartrack-studio:latest` (build it with `docker build -t amartrack-studio:latest .`,
+or set `AMARTRACK_IMAGE`, e.g. to a published `ghcr.io/<owner>/amartrack-studio` image). Sessions live in the
+workspace: `./.amartrack` when it exists, otherwise `~/.amartrack`. `amartrack down` stops the studio; `amartrack logs -f`
+follows its logs. Every other command is a session command; see [docs/agent-cli.md](docs/agent-cli.md).
+
 ## Highlights
 
 - **Genuine Tracktion Engine v3.2.0 Core (`engine/`)**

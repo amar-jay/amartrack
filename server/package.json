@@ -23,5 +23,19 @@
     "@types/node": "^22.10.2",
     "tsx": "^4.19.2",
     "typescript": "^5.7.2"
+  },
+  "description": "Amartrack studio server, CLI and scripting SDK for agents",
+  "bin": {
+    "amartrack": "dist/cli/amartrack.js"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "exports": {
+    "./sdk": "./dist/cli/sdk.js"
   }
 }
