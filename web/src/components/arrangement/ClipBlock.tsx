@@ -6,8 +6,8 @@ import { Clip, Track } from '../../types';
 import { useTrackPalette } from '../../lib/color';
 import { clipCommand, clipReference, copyText } from '../../lib/agentRef';
 import { snapBeat } from '../../lib/format';
-import { cx } from '../ui/Button';
-import { themeInfo } from '../../theme/themes';
+import { cx } from '../kit/Button';
+import { isDark } from '../../theme/themes';
 
 interface Props {
   clip: Clip;
@@ -33,7 +33,7 @@ export const ClipBlock = memo(function ClipBlock({ clip, track, ppb, height, bpb
   const toast = useStudioStore((s) => s.toast);
   const cliPrefix = useSettings((s) => s.cliPrefix);
   const palette = useTrackPalette(track.color);
-  const dark = themeInfo(useSettings((s) => s.theme)).dark;
+  const dark = isDark(useSettings((s) => s.theme));
   const [preview, setPreview] = useState<{ start: number; length: number } | null>(null);
   const drag = useRef<Drag | null>(null);
 
@@ -102,7 +102,6 @@ export const ClipBlock = memo(function ClipBlock({ clip, track, ppb, height, bpb
     e.stopPropagation();
     selectClip(clip.id);
     openMenu(e.clientX, e.clientY, [
-      { label: 'Open in editor', onSelect: () => selectClip(clip.id, { openEditor: true }) },
       { label: 'Rename…', icon: <Pencil size={13} />, onSelect: rename },
       { label: 'Duplicate', icon: <Copy size={13} />, hint: 'Ctrl D', onSelect: () => void duplicateClip(clip.id) },
       { label: 'Split at playhead', icon: <Scissors size={13} />, hint: 'S', onSelect: () => void splitClip(clip.id) },
@@ -126,11 +125,7 @@ export const ClipBlock = memo(function ClipBlock({ clip, track, ppb, height, bpb
   };
 
   const agentRing =
-    change === 'added'
-      ? 'shadow-agent-glow'
-      : change === 'modified'
-        ? 'shadow-[0_0_0_1px_rgb(var(--agent)/0.75),0_0_14px_-3px_rgb(var(--agent)/0.6)]'
-        : '';
+    change ? 'outline outline-[1.5px] outline-offset-0 outline-agent' : '';
 
   return (
     <div
@@ -168,7 +163,7 @@ export const ClipBlock = memo(function ClipBlock({ clip, track, ppb, height, bpb
         {clip.muted && <VolumeX size={10} className="shrink-0 text-fg/80" />}
         <span className="min-w-0 flex-1 truncate text-2xs font-semibold text-fg">{width > 28 ? clip.name : ''}</span>
         {change && width > 60 && (
-          <span className="shrink-0 rounded-[3px] bg-agent px-1 font-mono text-[9px] font-bold leading-[13px] text-on-accent">
+          <span className="shrink-0 rounded-[3px] bg-agent px-1 font-mono text-[9px] font-bold leading-[13px] text-on-brand">
             {change === 'added' ? 'NEW' : 'EDIT'}
           </span>
         )}

@@ -5,7 +5,7 @@ import { laneHeight, useSettings } from '../../store/settingsStore';
 import { Clip, SessionState, Track } from '../../types';
 import { clipChangeMap, touchedRange, trackChangeMap } from '../../lib/diff';
 import { barRangeLabel, clamp, floorSnap, snapBeat } from '../../lib/format';
-import { cx } from '../ui/Button';
+import { cx } from '../kit/Button';
 import { TrackHeader, AddTrackButton } from './TrackHeader';
 import { ClipBlock } from './ClipBlock';
 
@@ -158,7 +158,7 @@ export function Arrangement() {
         <div className="flex" style={{ height: fillerH }}>
           <div className="sticky left-0 z-10 shrink-0 border-r border-line bg-bg" style={{ width: HEADER_W }}>
             {tracks.length === 0 && (
-              <div className="p-4 text-sm text-muted">
+              <div className="p-4 text-sm text-subtle">
                 Empty session. Add a track, drop a WAV here, or ask your agent to sketch something.
               </div>
             )}
@@ -172,7 +172,7 @@ export function Arrangement() {
             {tracks.length > 0 && fillerH > 140 && (
               <div className="pointer-events-none sticky left-0 flex h-full items-center justify-center" style={{ width: Math.min(laneW, viewW - HEADER_W) }}>
                 <div className="text-center text-xs leading-5 text-faint/80">
-                  <div className="text-sm text-muted/80">Drag across a track to mark a spot for your agent</div>
+                  <div className="text-sm text-subtle/80">Drag across a track to mark a spot for your agent</div>
                   Record or drop audio to add a sample · your agent does the rest
                 </div>
               </div>
@@ -207,8 +207,8 @@ const PlayheadLine = memo(function PlayheadLine({ ppb, top }: { ppb: number; top
       style={{
         top,
         left: HEADER_W + beat * ppb,
-        background: 'rgb(var(--accent))',
-        boxShadow: playing ? '0 0 10px 1px rgb(var(--accent) / 0.55)' : 'none',
+        background: 'rgb(var(--brand))',
+        boxShadow: playing ? '0 0 10px 1px rgb(var(--brand) / 0.55)' : 'none',
       }}
     />
   );
@@ -300,7 +300,7 @@ const TrackLane = memo(function TrackLane({ track, session, ppb, width, height, 
 
   return (
     <div
-      className={cx('relative border-b border-line/70', selected ? 'bg-fg/[0.022]' : '', dragOver && 'bg-accent/[0.06]')}
+      className={cx('relative border-b border-line/70', selected ? 'bg-fg/[0.022]' : '', dragOver && 'bg-brand/[0.06]')}
       style={{ width, height, ...gridStyle(ppb, bpb) }}
       onPointerDown={(e) => {
         if (e.target !== e.currentTarget || e.button !== 0) return;
@@ -336,7 +336,7 @@ const TrackLane = memo(function TrackLane({ track, session, ppb, width, height, 
     >
       {loopOn && (
         <div
-          className="pointer-events-none absolute inset-y-0 border-x border-accent/15 bg-accent/[0.035]"
+          className="pointer-events-none absolute inset-y-0 border-x border-brand/15 bg-brand/[0.035]"
           style={{ left: session.loopStartBeat * ppb, width: (session.loopEndBeat - session.loopStartBeat) * ppb }}
         />
       )}
@@ -351,7 +351,7 @@ const TrackLane = memo(function TrackLane({ track, session, ppb, width, height, 
         .map((c) => (
           <div
             key={c.id}
-            className="pointer-events-none absolute inset-y-0 z-[3] border-x border-dashed border-accent/50 bg-accent/[0.06]"
+            className="pointer-events-none absolute inset-y-0 z-[3] border-x border-dashed border-brand/50 bg-brand/[0.06]"
             style={{ left: (c.startBeat ?? 0) * ppb, width: Math.max(2, ((c.endBeat ?? (c.startBeat ?? 0) + 1) - (c.startBeat ?? 0)) * ppb) }}
             title={c.text}
           />
@@ -511,19 +511,19 @@ function Ruler({ session, ppb, width, reviewRange }: RulerProps) {
         <div
           data-loop="move"
           className={cx(
-            'absolute top-0 h-[5px] cursor-grab rounded-b-[3px] transition-colors active:cursor-grabbing',
-            session.loopEnabled ? 'bg-accent shadow-[0_0_10px_rgb(var(--accent)/0.5)]' : 'bg-line-strong'
+            'absolute bottom-[3px] top-[3px] cursor-grab rounded-sm border transition-colors active:cursor-grabbing',
+            session.loopEnabled ? 'border-fg/25 bg-fg/[0.08]' : 'border-line bg-transparent'
           )}
           style={{ left: loopStart * ppb, width: Math.max(4, (loopEnd - loopStart) * ppb) }}
           title={`Loop ${barRangeLabel(loopStart, loopEnd, bpb)} — click to toggle, drag to move`}
         >
-          <div data-loop="start" className="absolute -left-[4px] top-0 h-[9px] w-[8px] cursor-ew-resize" />
-          <div data-loop="end" className="absolute -right-[4px] top-0 h-[9px] w-[8px] cursor-ew-resize" />
+          <div data-loop="start" className="absolute -left-[4px] inset-y-0 w-[8px] cursor-ew-resize" />
+          <div data-loop="end" className="absolute -right-[4px] inset-y-0 w-[8px] cursor-ew-resize" />
         </div>
         {session.markers.map((m) => (
           <button
             key={m.id}
-            className="group absolute bottom-0 top-[6px] flex items-center"
+            className="group absolute inset-y-0 z-[1] flex items-center"
             style={{ left: m.beat * ppb }}
             onPointerDown={(e) => e.stopPropagation()}
             onClick={() => seek(m.beat)}
@@ -539,7 +539,7 @@ function Ruler({ session, ppb, width, reviewRange }: RulerProps) {
           >
             <span className="h-full w-[2px] rounded-full" style={{ background: m.color }} />
             <span
-              className="ml-1 max-w-[140px] truncate text-2xs font-medium leading-[14px] text-muted group-hover:text-fg"
+              className="ml-1 max-w-[140px] truncate text-2xs font-medium leading-[14px] text-subtle group-hover:text-fg"
             >
               {m.name}
             </span>
@@ -559,7 +559,7 @@ function Ruler({ session, ppb, width, reviewRange }: RulerProps) {
         {Array.from({ length: bars }, (_, i) => (
           <div key={i} className="pointer-events-none absolute bottom-0 top-0" style={{ left: i * barW }}>
             <div className={cx('absolute bottom-0 w-px', i % labelEvery === 0 ? 'top-0 bg-line-strong' : 'top-3/4 bg-line')} />
-            {i % labelEvery === 0 && <div className="lcd absolute left-1.5 top-[5px] text-2xs text-muted">{i + 1}</div>}
+            {i % labelEvery === 0 && <div className="lcd absolute left-1.5 top-[5px] text-2xs text-subtle">{i + 1}</div>}
             {barW >= 48 &&
               Array.from({ length: bpb - 1 }, (_, k) => (
                 <div key={k} className="absolute bottom-0 h-[5px] w-px bg-line" style={{ left: (k + 1) * ppb }} />
@@ -582,9 +582,9 @@ function RulerPlayhead({ ppb }: { ppb: number }) {
   const beat = useStudioStore((s) => s.playheadBeat);
   return (
     <div className="pointer-events-none absolute bottom-0 top-0" style={{ left: beat * ppb }}>
-      <div className="absolute bottom-0 top-0 w-px bg-accent" />
+      <div className="absolute bottom-0 top-0 w-px bg-brand" />
       <svg width="11" height="7" viewBox="0 0 11 7" className="absolute -left-[5px] top-0">
-        <path d="M0 0h11L5.5 7z" fill="rgb(var(--accent))" />
+        <path d="M0 0h11L5.5 7z" fill="rgb(var(--brand))" />
       </svg>
     </div>
   );

@@ -2,12 +2,12 @@ import { useEffect, useRef, useState } from 'react';
 import { Check, Eye, MapPin, Mic, Square, Trash2, Waves, X } from 'lucide-react';
 import { Cue, useStudioStore } from '../../store/studioStore';
 import { barRangeLabel, timeAgo } from '../../lib/format';
-import { Button, cx, IconButton } from '../ui/Button';
-import { Segmented } from '../ui/Controls';
+import { Button, cx, IconButton } from '../kit/Button';
+import { Segmented } from '../kit/Controls';
 
 function cueWhere(cue: Pick<Cue, 'trackId' | 'startBeat' | 'endBeat'>, trackName: (id: string) => string | undefined, bpb: number) {
   const parts: string[] = [];
-  parts.push(cue.trackId ? (trackName(cue.trackId) ?? 'track') : 'Whole song');
+  parts.push(cue.trackId ? (trackName(cue.trackId) ?? 'Track no longer in session') : 'Whole song');
   if (cue.startBeat != null) parts.push(barRangeLabel(cue.startBeat, cue.endBeat ?? cue.startBeat + 1, bpb));
   return parts.join(' · ');
 }
@@ -45,7 +45,7 @@ export function CueList() {
         />
       </div>
       {rows.length === 0 && (
-        <div className="rounded-xl border border-dashed border-line p-4 text-xs leading-[18px] text-muted">
+        <div className="rounded-xl border border-dashed border-line p-4 text-xs leading-[18px] text-subtle">
           {filter === 'active' ? (
             <>
               <div className="mb-1 font-medium text-fg/90">Tell the agent what you hear</div>
@@ -63,11 +63,11 @@ export function CueList() {
           return (
             <div key={c.id} className="group rounded-xl border border-line bg-raised p-3">
               <div className="flex items-start gap-2">
-                <div className="mt-0.5 text-muted">{c.kind === 'sample' ? <Waves size={13} /> : <MapPin size={13} />}</div>
+                <div className="mt-0.5 text-subtle">{c.kind === 'sample' ? <Waves size={13} /> : <MapPin size={13} />}</div>
                 <div className="min-w-0 flex-1">
                   <div className="text-sm leading-5 text-fg">{c.text}</div>
                   <button
-                    className="mt-0.5 text-2xs text-faint hover:text-muted"
+                    className="mt-0.5 text-2xs text-faint hover:text-subtle"
                     onClick={() => c.startBeat != null && seek(c.startBeat)}
                     disabled={c.startBeat == null}
                   >
@@ -119,8 +119,8 @@ export function MarkComposer() {
   return (
     <div className="pointer-events-none absolute inset-x-0 top-14 z-40 flex justify-center px-4">
       <div className="pointer-events-auto w-[460px] animate-slide-up rounded-2xl border border-line-strong bg-raised p-3 shadow-pop">
-        <div className="mb-2 flex items-center gap-2 text-xs text-muted">
-          <MapPin size={13} className="text-accent" />
+        <div className="mb-2 flex items-center gap-2 text-xs text-subtle">
+          <MapPin size={13} className="text-brand" />
           <span className="font-medium text-fg">{whole || !track ? 'Whole song' : track.name}</span>
           <span>· {barRangeLabel(mark.start, mark.end, bpb)}</span>
           <div className="flex-1" />
@@ -147,7 +147,7 @@ export function MarkComposer() {
             if (e.key === 'Escape') setMark(null);
           }}
           placeholder="What should happen here? e.g. “drums drop out, bass carries it”"
-          className="w-full resize-none rounded-lg border border-line bg-sunken px-3 py-2 text-sm outline-none placeholder:text-faint focus:border-accent/60"
+          className="w-full resize-none rounded-lg border border-line bg-sunken px-3 py-2 text-sm outline-none placeholder:text-faint focus:border-brand/60"
         />
         <div className="mt-2 flex items-center gap-2">
           <Button variant="ghost" size="xs" onClick={() => void setLoop(true, mark.start, mark.end)}>

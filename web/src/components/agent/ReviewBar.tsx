@@ -2,7 +2,7 @@ import { Bot, Check, Repeat, RotateCcw, X } from 'lucide-react';
 import { useStudioStore, useReviewTx } from '../../store/studioStore';
 import { touchedRange } from '../../lib/diff';
 import { barRangeLabel } from '../../lib/format';
-import { Button, cx, IconButton, Kbd } from '../ui/Button';
+import { Button, cx, IconButton, Kbd } from '../kit/Button';
 
 /** Floating review controls over the arrangement while a change is in focus. */
 export function ReviewBar() {
@@ -27,7 +27,7 @@ export function ReviewBar() {
       title={has ? `${m === 'before' ? 'Before' : 'After'} this change (${label})` : 'No render for single edits'}
       className={cx(
         'flex h-7 items-center gap-1.5 rounded-md px-2 text-xs font-semibold transition-colors disabled:opacity-35',
-        mode === m ? 'bg-agent text-on-accent' : 'text-fg/85 hover:bg-fg/[0.08]'
+        mode === m ? 'bg-agent text-on-brand' : 'text-fg/85 hover:bg-fg/[0.08]'
       )}
     >
       {label}

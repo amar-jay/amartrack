@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  Headphones,
   ChevronDown,
   Download,
   FilePlus2,
@@ -21,28 +22,21 @@ import { useStudioStore, usePendingReviews } from '../store/studioStore';
 import { useSettings } from '../store/settingsStore';
 import { NOTE_NAMES, SCALES, scaleLabel } from '../types';
 import { fileName, formatPosition, formatTime, keyName, timeAgo } from '../lib/format';
-import { Button, cx, Divider, IconButton, Kbd } from './ui/Button';
-import { DragNumber } from './ui/DragNumber';
-import { Modal, Popover } from './ui/Overlay';
-import { StereoMeter } from './ui/Controls';
+import { Button, cx, Divider, IconButton, Kbd } from './kit/Button';
+import { DragNumber } from './kit/DragNumber';
+import { Modal, Popover } from './kit/Overlay';
+import { StereoMeter } from './kit/Controls';
 import { RecordButton } from './agent/Cues';
 
-export function EmberMark({ size = 22 }: { size?: number }) {
+export function EmberMark({ size = 28 }: { size?: number }) {
   return (
-    <svg width={size} height={size} viewBox="0 0 32 32" aria-hidden>
-      <defs>
-        <linearGradient id="ember-g" x1="0" y1="1" x2="0.4" y2="0">
-          <stop offset="0" stopColor="rgb(var(--accent))" />
-          <stop offset="1" stopColor="rgb(var(--accent-2))" />
-        </linearGradient>
-      </defs>
-      <rect width="32" height="32" rx="8" fill="rgb(var(--raised))" stroke="rgb(var(--line-strong))" />
-      <path
-        d="M16.4 5c.9 3.4 5.6 5.7 5.6 11.2A6 6 0 0 1 10 16.4c0-2.6 1.4-4.3 2.9-5.6.3 1.9 1.3 3.1 2.5 3.6.2-3.8-.4-6.6 1-9.4z"
-        fill="url(#ember-g)"
-      />
-      <circle cx="16" cy="19.5" r="2.4" fill="rgb(var(--raised))" opacity="0.55" />
-    </svg>
+    <div
+      className="flex shrink-0 items-center justify-center rounded-lg bg-primary text-primary-foreground shadow-sm"
+      style={{ width: size, height: size }}
+      aria-hidden
+    >
+      <Headphones size={Math.round(size * 0.58)} strokeWidth={2.2} />
+    </div>
   );
 }
 
@@ -81,18 +75,20 @@ function SessionMenu() {
       <button
         ref={anchor}
         onClick={() => setOpen((o) => !o)}
+        title={session?.filePath || 'Unsaved session'}
         className={cx(
-          'group flex h-9 min-w-0 max-w-[260px] items-center gap-2 rounded-lg px-2 text-left transition-colors hover:bg-fg/[0.05]',
-          open && 'bg-fg/[0.06]'
+          'group flex h-9 min-w-0 max-w-[320px] items-center gap-2 rounded-lg border border-transparent px-2.5 transition-colors hover:border-border hover:bg-muted/50',
+          open && 'border-border bg-muted/50'
         )}
       >
-        <div className="min-w-0">
-          <div className="truncate text-[13px] font-semibold leading-4">{session?.name ?? 'Amartrack'}</div>
-          <div className="truncate text-2xs leading-3 text-faint">
-            {session ? `${session.filePath ? fileName(session.filePath) : 'Unsaved'} · rev ${session.revision}` : 'Connecting…'}
-          </div>
-        </div>
-        <ChevronDown size={13} className="shrink-0 text-faint group-hover:text-muted" />
+        <span className="truncate text-[14px] font-semibold tracking-tight">{session?.name ?? 'Connecting…'}</span>
+        {session && (
+          <span className="shrink-0 rounded-md border border-border px-1.5 py-0.5 font-mono text-[10px] leading-none text-muted-foreground">
+            rev {session.revision}
+          </span>
+        )}
+        {session && !session.filePath && <span className="shrink-0 text-[11px] text-muted-foreground">unsaved</span>}
+        <ChevronDown size={14} className="shrink-0 text-muted-foreground" />
       </button>
       <input
         ref={file}
@@ -119,7 +115,7 @@ function SessionMenu() {
               className="flex items-start gap-2 rounded-md px-2 py-1.5 text-left hover:bg-fg/[0.06]"
               onClick={() => guarded(`Open the “${t.name}” template`, () => void loadTemplate(t.id))}
             >
-              <LayoutTemplate size={14} className="mt-0.5 shrink-0 text-muted" />
+              <LayoutTemplate size={14} className="mt-0.5 shrink-0 text-subtle" />
               <div className="min-w-0">
                 <div className="text-sm text-fg/90">{t.name}</div>
                 <div className="truncate text-2xs text-faint">{t.detail}</div>
@@ -140,7 +136,7 @@ function SessionMenu() {
                 className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left hover:bg-fg/[0.06]"
                 onClick={() => guarded(`Open “${s.name}”`, () => void loadSaved(s.filePath))}
               >
-                <FolderOpen size={14} className="shrink-0 text-muted" />
+                <FolderOpen size={14} className="shrink-0 text-subtle" />
                 <div className="min-w-0 flex-1 truncate text-sm text-fg/90">{s.name}</div>
                 <div className="shrink-0 text-2xs text-faint">{timeAgo(s.modifiedAt)}</div>
               </button>
@@ -149,7 +145,7 @@ function SessionMenu() {
         </div>
       </Popover>
       <Modal open={!!confirm} onClose={() => setConfirm(null)} title="Replace the open session?" width={400}>
-        <div className="space-y-4 p-4 text-sm text-muted">
+        <div className="space-y-4 p-4 text-sm text-subtle">
           <p>
             {confirm?.label} replaces the session in the engine and clears its review and undo history. Your agent will
             see the new session too.
@@ -189,7 +185,7 @@ function SessionMenu() {
 function MenuRow({ icon, label, hint, onClick }: { icon: React.ReactNode; label: string; hint?: string; onClick: () => void }) {
   return (
     <button className="flex h-8 items-center gap-2 rounded-md px-2 text-left text-sm text-fg/90 hover:bg-fg/[0.06]" onClick={onClick}>
-      <span className="text-muted">{icon}</span>
+      <span className="text-subtle">{icon}</span>
       <span className="flex-1">{label}</span>
       {hint && <span className="font-mono text-2xs text-faint">{hint}</span>}
     </button>
@@ -282,7 +278,7 @@ function PositionDisplay() {
       </div>
       <div className="lcd flex items-center gap-1 text-2xs leading-3 text-faint">
         {rendering ? (
-          <span className="flex items-center gap-1 text-accent">
+          <span className="flex items-center gap-1 text-brand">
             <Loader2 size={9} className="animate-spin" /> rendering
           </span>
         ) : (
@@ -332,7 +328,7 @@ function MeterPicker() {
               className={cx(
                 'lcd h-8 rounded-md text-sm',
                 session.timeSigNumerator === n && session.timeSigDenominator === d
-                  ? 'bg-accent/15 text-accent'
+                  ? 'bg-brand/15 text-brand'
                   : 'text-fg/85 hover:bg-fg/[0.07]'
               )}
             >
@@ -371,7 +367,7 @@ function KeyPicker() {
                 onClick={() => void setKey(i, session.keyScale)}
                 className={cx(
                   'h-7 rounded-md text-sm font-medium',
-                  session.keyRoot === i ? 'bg-accent text-on-accent' : n.length > 1 ? 'bg-sunken text-muted hover:text-fg' : 'bg-overlay text-fg/90 hover:bg-fg/10'
+                  session.keyRoot === i ? 'bg-brand text-on-brand' : n.length > 1 ? 'bg-sunken text-subtle hover:text-fg' : 'bg-overlay text-fg/90 hover:bg-fg/10'
                 )}
               >
                 {n}
@@ -388,7 +384,7 @@ function KeyPicker() {
                 }}
                 className={cx(
                   'h-7 rounded-md px-2 text-left text-sm capitalize',
-                  session.keyScale === s ? 'bg-accent/15 text-accent' : 'text-fg/85 hover:bg-fg/[0.07]'
+                  session.keyScale === s ? 'bg-brand/15 text-brand' : 'text-fg/85 hover:bg-fg/[0.07]'
                 )}
               >
                 {scaleLabel(s)}
@@ -423,7 +419,7 @@ function Transport() {
           onClick={() => void toggle()}
           className={cx(
             'relative flex h-8 w-10 items-center justify-center rounded-lg transition-all',
-            isPlaying ? 'bg-accent text-on-accent shadow-glow' : 'bg-fg/[0.08] text-fg hover:bg-fg/[0.13]'
+            isPlaying ? 'bg-brand text-on-brand shadow-glow' : 'bg-fg/[0.08] text-fg hover:bg-fg/[0.13]'
           )}
         >
           {rendering ? (
@@ -511,10 +507,10 @@ function AgentPill() {
     return (
       <button
         onClick={open}
-        className="flex h-8 items-center gap-2 rounded-lg border border-accent/40 bg-accent/10 pl-2.5 pr-3 text-sm font-medium text-accent shadow-[0_0_16px_-6px_rgb(var(--accent)/0.6)]"
+        className="flex h-8 items-center gap-2 rounded-lg border border-brand/40 bg-brand/10 pl-2.5 pr-3 text-sm font-medium text-brand shadow-[0_0_16px_-6px_rgb(var(--brand)/0.6)]"
         title="Agent changes waiting for your review"
       >
-        <span className="h-2 w-2 rotate-45 rounded-[2px] bg-accent" />
+        <span className="h-2 w-2 rotate-45 rounded-[2px] bg-brand" />
         {pending.length} to review
       </button>
     );
@@ -540,13 +536,11 @@ export function TopBar() {
   const setSetting = useSettings((s) => s.set);
 
   return (
-    <header className="relative z-30 grid h-[52px] shrink-0 grid-cols-[1fr_auto_1fr] items-center gap-3 border-b border-line bg-bg px-3">
+    <header className="relative z-30 grid h-14 shrink-0 grid-cols-[1fr_auto_1fr] items-center gap-4 border-b border-line bg-bg px-4">
       <div className="flex min-w-0 items-center gap-2">
-        <div className="flex items-center gap-2 pr-1" title="Amartrack Studio">
+        <div className="flex items-center gap-2.5 pr-2" title="Amartrack Studio">
           <EmberMark />
-          <span className="hidden text-[13px] font-semibold tracking-tight 2xl:inline">
-            Amar<span className="ember-text">track</span>
-          </span>
+          <span className="hidden text-[14px] font-semibold tracking-tight lg:inline">Amartrack</span>
         </div>
         <Divider />
         <SessionMenu />
