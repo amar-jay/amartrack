@@ -41,7 +41,7 @@ export function trackPalette(color: string, themeId: string, mode: 'harmonized' 
   if (hit) return hit;
   const hsl = hexToHsl(color) ?? { h: 24, s: 70, l: 60 };
   const t = trackTone(themeId as never);
-  const s = mode === 'harmonized' ? Math.min(hsl.s, t.s) * 0.35 + t.s * 0.65 : hsl.s;
+  const s = mode === 'harmonized' ? t.s : hsl.s;
   const l = mode === 'harmonized' ? t.l : hsl.l;
   const h = Math.round(hsl.h);
   const solid = `hsl(${h} ${s.toFixed(1)}% ${l.toFixed(1)}%)`;

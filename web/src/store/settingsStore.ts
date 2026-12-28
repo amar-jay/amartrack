@@ -21,6 +21,7 @@ export interface SettingsState {
   cliPrefix: string;
   /** Layout */
   railOpen: boolean;
+  railWidth: number;
   dockOpen: boolean;
   dockHeight: number;
 
@@ -44,6 +45,7 @@ export const DEFAULT_SETTINGS: SettingsData = {
   engineUrl: 'http://127.0.0.1:48080',
   cliPrefix: 'npm run --silent cli --',
   railOpen: true,
+  railWidth: 340,
   dockOpen: true,
   dockHeight: 320,
 };

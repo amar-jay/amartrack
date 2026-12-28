@@ -17,7 +17,7 @@ interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
 }
 
 const shadVariant = {
-  ghost: 'ghost',
+  ghost: 'outline',
   subtle: 'secondary',
   accent: 'default',
   danger: 'destructive',

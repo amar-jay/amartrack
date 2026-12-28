@@ -61,9 +61,33 @@ export function AgentRail() {
   const pending = usePendingReviews();
   const history = useStudioStore((s) => s.history);
   const cues = useStudioStore((s) => s.cues);
+  const railWidth = useSettings((s) => s.railWidth);
+  const setSetting = useSettings((s) => s.set);
 
   return (
-    <aside className="flex h-full w-[300px] xl:w-[340px] shrink-0 flex-col border-l border-line bg-surface">
+    <aside className="relative flex h-full shrink-0 flex-col border-l border-line bg-surface" style={{ width: railWidth }}>
+      <div
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize panel"
+        title="Drag to resize · double-click to reset"
+        className="absolute -left-1 top-0 z-20 h-full w-2 cursor-col-resize transition-colors hover:bg-ring/40 active:bg-ring/60"
+        onPointerDown={(e) => {
+          e.preventDefault();
+          (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+          const startX = e.clientX;
+          const startW = railWidth;
+          const move = (ev: PointerEvent) =>
+            setSetting('railWidth', Math.round(Math.min(Math.max(260, startW + startX - ev.clientX), Math.min(720, window.innerWidth * 0.6))));
+          const up = () => {
+            window.removeEventListener('pointermove', move);
+            window.removeEventListener('pointerup', up);
+          };
+          window.addEventListener('pointermove', move);
+          window.addEventListener('pointerup', up);
+        }}
+        onDoubleClick={() => setSetting('railWidth', 340)}
+      />
       <PresenceHeader />
       <div className="flex h-9 shrink-0 items-center gap-1 border-b border-line px-2">
         <RailTab
@@ -494,7 +518,7 @@ function Handoff() {
       </div>
       <div className="flex gap-1.5">
         <Button
-          variant="outline"
+          variant="accent"
           size="sm"
           className="flex-1"
           icon={<Clipboard size={13} />}
@@ -516,7 +540,7 @@ function Handoff() {
           }}
           title="Copy just the current selection reference"
         >
-          Focus
+          Copy focus
         </Button>
       </div>
     </div>

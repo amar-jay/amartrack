@@ -124,7 +124,7 @@ export function SettingsModal() {
   const st = useSettings();
   return (
     <Modal open={open} onClose={close} title="Settings" width={680}>
-      <div className="flex min-h-[300px] max-h-[70vh]">
+      <div className="flex h-[480px] max-h-[75vh]">
         <nav className="w-40 shrink-0 space-y-0.5 border-r border-line p-2">
           {SECTIONS.map((s) => (
             <button

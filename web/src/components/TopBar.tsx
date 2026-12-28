@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  Headphones,
   ChevronDown,
   Download,
   FilePlus2,
@@ -27,22 +28,15 @@ import { Modal, Popover } from './kit/Overlay';
 import { StereoMeter } from './kit/Controls';
 import { RecordButton } from './agent/Cues';
 
-export function EmberMark({ size = 22 }: { size?: number }) {
+export function EmberMark({ size = 28 }: { size?: number }) {
   return (
-    <svg width={size} height={size} viewBox="0 0 32 32" aria-hidden>
-      <defs>
-        <linearGradient id="ember-g" x1="0" y1="1" x2="0.4" y2="0">
-          <stop offset="0" stopColor="rgb(var(--brand))" />
-          <stop offset="1" stopColor="rgb(var(--brand-2))" />
-        </linearGradient>
-      </defs>
-      <rect width="32" height="32" rx="8" fill="rgb(var(--raised))" stroke="rgb(var(--line-strong))" />
-      <path
-        d="M16.4 5c.9 3.4 5.6 5.7 5.6 11.2A6 6 0 0 1 10 16.4c0-2.6 1.4-4.3 2.9-5.6.3 1.9 1.3 3.1 2.5 3.6.2-3.8-.4-6.6 1-9.4z"
-        fill="url(#ember-g)"
-      />
-      <circle cx="16" cy="19.5" r="2.4" fill="rgb(var(--raised))" opacity="0.55" />
-    </svg>
+    <div
+      className="flex shrink-0 items-center justify-center rounded-lg bg-primary text-primary-foreground shadow-sm"
+      style={{ width: size, height: size }}
+      aria-hidden
+    >
+      <Headphones size={Math.round(size * 0.58)} strokeWidth={2.2} />
+    </div>
   );
 }
 
@@ -81,18 +75,20 @@ function SessionMenu() {
       <button
         ref={anchor}
         onClick={() => setOpen((o) => !o)}
+        title={session?.filePath || 'Unsaved session'}
         className={cx(
-          'group flex h-9 min-w-0 max-w-[260px] items-center gap-2 rounded-lg px-2 text-left transition-colors hover:bg-fg/[0.05]',
-          open && 'bg-fg/[0.06]'
+          'group flex h-9 min-w-0 max-w-[320px] items-center gap-2 rounded-lg border border-transparent px-2.5 transition-colors hover:border-border hover:bg-muted/50',
+          open && 'border-border bg-muted/50'
         )}
       >
-        <div className="min-w-0">
-          <div className="truncate text-[13px] font-semibold leading-4">{session?.name ?? 'Amartrack'}</div>
-          <div className="truncate text-2xs leading-3 text-faint">
-            {session ? `${session.filePath ? fileName(session.filePath) : 'Unsaved'} · rev ${session.revision}` : 'Connecting…'}
-          </div>
-        </div>
-        <ChevronDown size={13} className="shrink-0 text-faint group-hover:text-subtle" />
+        <span className="truncate text-[14px] font-semibold tracking-tight">{session?.name ?? 'Connecting…'}</span>
+        {session && (
+          <span className="shrink-0 rounded-md border border-border px-1.5 py-0.5 font-mono text-[10px] leading-none text-muted-foreground">
+            rev {session.revision}
+          </span>
+        )}
+        {session && !session.filePath && <span className="shrink-0 text-[11px] text-muted-foreground">unsaved</span>}
+        <ChevronDown size={14} className="shrink-0 text-muted-foreground" />
       </button>
       <input
         ref={file}
@@ -540,13 +536,11 @@ export function TopBar() {
   const setSetting = useSettings((s) => s.set);
 
   return (
-    <header className="relative z-30 grid h-[52px] shrink-0 grid-cols-[1fr_auto_1fr] items-center gap-3 border-b border-line bg-bg px-3">
+    <header className="relative z-30 grid h-14 shrink-0 grid-cols-[1fr_auto_1fr] items-center gap-4 border-b border-line bg-bg px-4">
       <div className="flex min-w-0 items-center gap-2">
-        <div className="flex items-center gap-2 pr-1" title="Amartrack Studio">
+        <div className="flex items-center gap-2.5 pr-2" title="Amartrack Studio">
           <EmberMark />
-          <span className="hidden text-[13px] font-semibold tracking-tight 2xl:inline">
-            Amar<span className="ember-text">track</span>
-          </span>
+          <span className="hidden text-[14px] font-semibold tracking-tight lg:inline">Amartrack</span>
         </div>
         <Divider />
         <SessionMenu />

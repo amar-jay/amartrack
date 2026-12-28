@@ -125,11 +125,7 @@ export const ClipBlock = memo(function ClipBlock({ clip, track, ppb, height, bpb
   };
 
   const agentRing =
-    change === 'added'
-      ? 'shadow-agent-glow'
-      : change === 'modified'
-        ? 'shadow-[0_0_0_1px_rgb(var(--agent)/0.75),0_0_14px_-3px_rgb(var(--agent)/0.6)]'
-        : '';
+    change ? 'outline outline-[1.5px] outline-offset-0 outline-agent' : '';
 
   return (
     <div

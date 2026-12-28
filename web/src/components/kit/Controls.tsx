@@ -1,5 +1,7 @@
 import { ReactNode, useEffect, useRef } from 'react';
 import { cx } from './Button';
+import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { Switch as ShadSwitch } from '@/components/ui/switch';
 import { audioPlayer } from '../../audio/AudioPlayer';
 
 interface SegmentedProps<T extends string | number> {
@@ -10,49 +12,23 @@ interface SegmentedProps<T extends string | number> {
   className?: string;
 }
 
+/** shadcn Tabs used as a segmented control. */
 export function Segmented<T extends string | number>({ value, options, onChange, size = 'sm', className }: SegmentedProps<T>) {
   return (
-    <div className={cx('inline-flex rounded-md border border-line bg-sunken p-0.5', className)} role="radiogroup">
-      {options.map((o) => (
-        <button
-          key={String(o.value)}
-          role="radio"
-          aria-checked={o.value === value}
-          title={o.title}
-          onClick={() => onChange(o.value)}
-          className={cx(
-            'rounded-[5px] font-medium transition-colors',
-            size === 'xs' ? 'h-5 px-1.5 text-2xs' : 'h-6 px-2 text-xs',
-            o.value === value ? 'bg-overlay text-fg shadow-[0_1px_2px_rgb(0_0_0/0.35)]' : 'text-subtle hover:text-fg'
-          )}
-        >
-          {o.label}
-        </button>
-      ))}
-    </div>
+    <Tabs value={String(value)} onValueChange={(v) => { const o = options.find((x) => String(x.value) === v); if (o) onChange(o.value); }}>
+      <TabsList className={cx(size === 'xs' ? 'h-7' : '', className)}>
+        {options.map((o) => (
+          <TabsTrigger key={String(o.value)} value={String(o.value)} title={o.title} className={size === 'xs' ? 'px-2 text-xs' : 'px-3'}>
+            {o.label}
+          </TabsTrigger>
+        ))}
+      </TabsList>
+    </Tabs>
   );
 }
 
 export function Switch({ checked, onChange, label }: { checked: boolean; onChange: (v: boolean) => void; label: string }) {
-  return (
-    <button
-      role="switch"
-      aria-checked={checked}
-      aria-label={label}
-      onClick={() => onChange(!checked)}
-      className={cx(
-        'relative h-[18px] w-8 shrink-0 rounded-full border transition-colors',
-        checked ? 'border-brand/60 bg-brand' : 'border-line-strong bg-sunken'
-      )}
-    >
-      <span
-        className={cx(
-          'absolute top-1/2 h-3 w-3 -translate-y-1/2 rounded-full shadow transition-all',
-          checked ? 'left-[15px] bg-on-brand' : 'left-[2px] bg-subtle'
-        )}
-      />
-    </button>
-  );
+  return <ShadSwitch aria-label={label} checked={checked} onCheckedChange={(v: boolean) => onChange(v)} />;
 }
 
 /** Real stereo peak meter driven by the Web Audio analysers. */

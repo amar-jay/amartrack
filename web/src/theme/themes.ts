@@ -18,7 +18,7 @@ export function isDark(id: ThemeId): boolean {
 
 /** Track colours stay muted so the neutral theme carries the interface. */
 export function trackTone(id: ThemeId) {
-  return isDark(id) ? { s: 32, l: 62 } : { s: 38, l: 50 };
+  return isDark(id) ? { s: 78, l: 62 } : { s: 72, l: 50 };
 }
 
 export function applyTheme(id: ThemeId): void {
