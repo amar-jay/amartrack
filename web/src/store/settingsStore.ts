@@ -17,6 +17,10 @@ export interface SettingsState {
   agentFocus: boolean;
   agentAutoAudition: boolean;
   agentToasts: boolean;
+  /** Recording: browser-side processing of the microphone signal. */
+  recordNoiseSuppression: boolean;
+  recordEchoCancellation: boolean;
+  recordAutoGain: boolean;
   engineUrl: string;
   cliPrefix: string;
   /** Layout */
@@ -42,6 +46,9 @@ export const DEFAULT_SETTINGS: SettingsData = {
   agentFocus: true,
   agentAutoAudition: false,
   agentToasts: true,
+  recordNoiseSuppression: true,
+  recordEchoCancellation: false,
+  recordAutoGain: false,
   engineUrl: 'http://127.0.0.1:48080',
   cliPrefix: 'npm run --silent cli --',
   railOpen: true,

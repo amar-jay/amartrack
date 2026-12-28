@@ -3,6 +3,7 @@ import { Check, Eye, MapPin, Mic, Square, Trash2, Waves, X } from 'lucide-react'
 import { Cue, useStudioStore } from '../../store/studioStore';
 import { barRangeLabel, timeAgo } from '../../lib/format';
 import { Button, cx, IconButton } from '../kit/Button';
+import { useSettings } from '../../store/settingsStore';
 import { Segmented } from '../kit/Controls';
 
 function cueWhere(cue: Pick<Cue, 'trackId' | 'startBeat' | 'endBeat'>, trackName: (id: string) => string | undefined, bpb: number) {
@@ -209,7 +210,22 @@ export function RecordButton() {
 
   const start = async () => {
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false } });
+      const opts = useSettings.getState();
+      const supported = navigator.mediaDevices.getSupportedConstraints();
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          noiseSuppression: opts.recordNoiseSuppression,
+          echoCancellation: opts.recordEchoCancellation,
+          autoGainControl: opts.recordAutoGain,
+          channelCount: { ideal: 2 },
+        },
+      });
+      const applied = stream.getAudioTracks()[0]?.getSettings();
+      if (opts.recordNoiseSuppression && (!supported.noiseSuppression || applied?.noiseSuppression === false)) {
+        toast('Noise suppression unavailable', 'info', {
+          detail: 'This browser or microphone does not support it, so the take is recorded unprocessed.',
+        });
+      }
       const mr = new MediaRecorder(stream);
       const chunks: Blob[] = [];
       mr.ondataavailable = (e) => e.data.size && chunks.push(e.data);

@@ -11,7 +11,7 @@ export type DockTab = 'editor' | 'mixer' | 'devices';
 export type AuditionMode = 'live' | 'before' | 'after';
 export type FocusArea = 'arrangement' | 'editor' | 'none';
 export type Connection = 'connecting' | 'online' | 'offline';
-export type SettingsSection = 'appearance' | 'editing' | 'agent' | 'shortcuts' | 'about';
+export type SettingsSection = 'appearance' | 'editing' | 'recording' | 'agent' | 'shortcuts' | 'about';
 
 export interface Toast {
   id: number;

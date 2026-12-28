@@ -83,6 +83,7 @@ const SECTIONS: Array<{ id: SettingsSection; label: string }> = [
   { id: 'appearance', label: 'Appearance' },
   { id: 'agent', label: 'Agent' },
   { id: 'editing', label: 'Editing' },
+  { id: 'recording', label: 'Recording' },
   { id: 'shortcuts', label: 'Shortcuts' },
 ];
 
@@ -189,6 +190,23 @@ export function SettingsModal() {
               </Row>
               <Row title="Notifications">
                 <Switch label="Agent notifications" checked={st.agentToasts} onChange={(v) => st.set('agentToasts', v)} />
+              </Row>
+            </>
+          )}
+          {section === 'recording' && (
+            <>
+              <p className="py-2 text-xs leading-[18px] text-subtle">
+                Processing runs in your browser on the microphone signal before the take is saved. Turn it off for instruments or
+                when you want the raw sound.
+              </p>
+              <Row title="Noise suppression" hint="Reduce steady background noise such as fans, hum and room hiss">
+                <Switch label="Noise suppression" checked={st.recordNoiseSuppression} onChange={(v) => st.set('recordNoiseSuppression', v)} />
+              </Row>
+              <Row title="Echo cancellation" hint="Remove the studio's playback picked up by the mic when recording without headphones">
+                <Switch label="Echo cancellation" checked={st.recordEchoCancellation} onChange={(v) => st.set('recordEchoCancellation', v)} />
+              </Row>
+              <Row title="Automatic gain" hint="Level the input volume automatically. Usually off for music">
+                <Switch label="Automatic gain" checked={st.recordAutoGain} onChange={(v) => st.set('recordAutoGain', v)} />
               </Row>
             </>
           )}
