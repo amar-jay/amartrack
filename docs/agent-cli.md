@@ -9,7 +9,27 @@ npm run --silent cli -- inspect
 npm run --silent cli -- operations
 ```
 
-Use `--silent` to suppress npm’s command banner, or invoke `node server/dist/cli/main.js` directly. The CLI writes one JSON value to stdout for each successful command. Errors produce a JSON error object on stderr and exit with status 1. Help prints plain text.
+Use `--silent` to suppress npm’s command banner, or invoke `node server/dist/cli/main.js` directly. The CLI writes one JSON value to stdout for each successful command. Errors produce a JSON error object on stderr and exit with status 1. Help prints plain text. Errors the engine can classify carry a `code`, and conflicts also include the session `status`:
+
+| `code` | Meaning | What to do |
+| --- | --- | --- |
+| `unsaved_changes` | Replacing the session would discard unsaved work | `save` first, or ask the musician; `--force` only if they agreed |
+| `transaction_active` | A transaction is open; the session cannot be replaced | Wait for it to finish |
+| `transaction_locked` | Another client's transaction owns the session | Wait, re-check `status`, then retry |
+| `revision_conflict` | The session changed since the revision you passed | Re-inspect, rebuild your edit, retry |
+| `render_failed` | The engine could not render the requested audio | Check the range and track IDs in the message |
+
+## The session belongs to the musician
+
+The open session is the musician's work. The engine protects it:
+
+- **Autosave.** Every change is mirrored to `.amartrack/autosave/current.tracktionedit`. When the engine (or its container) restarts, it restores that session instead of loading a template.
+- **Replacement guard.** `load`, `newSession` and `loadTemplate` are refused with `unsaved_changes` when the open session has edits that were not saved. `--force` (or `{"force": true}`) replaces it anyway, after writing a recovery copy to `sessions/.recovery/`; the path comes back as `backupPath`. Never force a replacement unless the musician asked for it. To build something new, use a separate engine instance (`--engine-url`).
+- **Status.** `status` (also included in `health`) reports `revision`, `dirty` (unsaved changes), `filePath` and `lock`, the active transaction if any.
+
+```sh
+npm run --silent cli -- status
+```
 
 ## Inspect and edit
 
@@ -30,7 +50,7 @@ The `operations` command lists supported method names and their ordered argument
 - Arrangement coordinates use zero-based absolute quarter-note beats. `--start`, `--end`, clip `startBeat`, `splitBeat`, and `targetStartBeat` use this coordinate system. Fractional beats are valid. At 4/4, bar 1 starts at beat 0 and bar 2 at beat 4.
 - MIDI `startBeat` is the position in the clip’s source sequence and is the coordinate used by note mutations. For `notes`, `clipStartBeat` is the note’s position relative to the displayed clip’s left edge. It equals the sequence `startBeat` minus the MIDI clip’s `contentOffsetBeats` and can be negative after a trim. `timelineStartBeat` adds the arrangement position of the clip. `timelineEndBeat` adds the note’s duration. Positions are based on the engine’s serialized beat precision. Older engines without `contentOffsetBeats` are treated as having zero offset.
 - Inspection ranges are half-open, `[start, end)`. Begin defaults to 0 and an omitted end is unbounded. `tracks` with a beat range shows matching clips and drops tracks without matches unless their ID is explicitly requested. `clips` keeps complete clip objects. `notes` selects source notes whose note intervals overlap both the visible clip and the requested range. Their returned coordinates retain the original note boundaries. With no range, all source notes are returned, including source notes hidden by the clip boundaries. The CLI reports source notes once, without expanding playback loop repetitions.
-- `render` uses absolute arrangement beats. With `--end` omitted, the engine uses the session end. The engine can extend very short requests to its minimum render duration.
+- `render` uses absolute arrangement beats. With `--end` omitted, the engine uses the session end. An empty range or an unknown track ID is an error.
 
 ## Run a JavaScript edit
 
@@ -57,15 +77,27 @@ npm run --silent cli -- run ./adjust-velocity.mjs -- CLIP_ID
 
 You can use the same SDK directly from another Node.js module with `import { Amartrack } from './server/dist/cli/sdk.js'` and `new Amartrack()`. Resolve the import path relative to that module. The SDK exposes the mutation names in `operations`, plus `getSession()`, `inspectTracks()`, `inspectClips()`, `inspectNotes()`, `getHistory()`, `acceptTransaction(id)`, `revertTransaction(id)`, `listSavedSessions()`, `saveSession(path)`, `loadSession(path)`, `renderWav(path, options)`, and `renderTransactionWav(path, id, version)`.
 
-`transaction({ title, actor, prompt }, callback)` defaults to actor `agent`. It begins an engine transaction, commits after the callback resolves, and returns the commit response plus `result`. A rejected callback or failed commit triggers an abort attempt. Allow operation failures to reach the wrapper and await edits sequentially before returning. Session replacement, saving, undo, redo, review actions, and manual transaction lifecycle calls belong outside the callback. Scripts run as ordinary local Node.js code with that process’s access. Run modules you trust.
+`transaction({ title, actor, prompt, expectedRevision }, callback)` defaults to actor `agent`. With `expectedRevision`, the transaction only begins if the session is still at the revision you inspected (`revision_conflict` otherwise). It begins an engine transaction, commits after the callback resolves, and returns the commit response plus `result`. A rejected callback or failed commit triggers an abort attempt. Allow operation failures to reach the wrapper and await edits sequentially before returning. Session replacement, saving, undo, redo, review actions, and manual transaction lifecycle calls belong outside the callback. Scripts run as ordinary local Node.js code with that process’s access. Run modules you trust.
 
-Transactions use the engine’s shared session. Arrange exclusive editing while a script runs. Rollback restores the engine snapshot and provides no isolation from another client’s edits or from filesystem side effects. If a connection fails during commit, check `inspect` and `history` before retrying to determine the state the engine reached.
+A transaction owns the session while it is open. Begin returns a `transactionToken`, which the SDK sends with every request inside the callback. Writes, commit and abort from any other client, including the musician's browser, are rejected with `transaction_locked` until it finishes, so keep transactions short. Playhead and loop changes are not locked. Rollback restores the engine snapshot; it cannot undo filesystem side effects. If a connection fails during commit, check `status` and `history` before retrying. A transaction abandoned by a crashed script can be cleared with `call abortTransaction '[{"force":true}]'`.
 
-## Audition, review, and save
+For single calls outside a transaction, `call OP ARGS --expect-revision N` rejects the write unless the session is still at revision `N`. Revisions increase across session replacement, so a stale number never matches a different session.
+
+## Listen
+
+Every render writes a WAV and returns `stats` measured from it, so you have numbers alongside what you hear:
 
 ```sh
 npm run --silent cli -- render ./section.wav --start 8 --end 16
-npm run --silent cli -- render ./track.wav --track TRACK_ID --start 8 --end 16
+npm run --silent cli -- render ./drums-bass.wav --track DRUMS_ID,BASS_ID --start 8 --end 16 --window 0.5
+npm run --silent cli -- stems ./stems --start 8 --end 16
+```
+
+`stats` contains `durationSeconds`, `peakDbfs`, `rmsDbfs`, `clippedSamples` (samples at full scale), `silent` (whole file below -60 dBFS), `leadingSilenceSeconds`, `trailingSilenceSeconds`, and `windowRmsDbfs`, the RMS of each `--window` seconds (default 1) to show the level over time. `-144` stands for digital silence. `--track` renders only those tracks, including muted ones. Without it, the mix honours mute and solo. `stems` writes one WAV per track to the directory. A render that fails returns `render_failed`; it never returns a silent file in place of audio. In scripts, use `studio.renderWav(path, { startBeat, endBeat, trackIds, windowSeconds })` and `studio.renderStems(dir, options)`.
+
+## Review and save
+
+```sh
 npm run --silent cli -- history
 npm run --silent cli -- render ./before.wav --transaction TRANSACTION_ID --version before
 npm run --silent cli -- render ./after.wav --transaction TRANSACTION_ID --version after
@@ -76,7 +108,7 @@ npm run --silent cli -- save /absolute/engine/path/session.tracktionedit
 npm run --silent cli -- load /absolute/engine/path/session.tracktionedit
 ```
 
-Use `hasBeforeAudio` and `hasAfterAudio` from `history` to check which transaction WAVs are cached. Choose `accept` to keep a change or `revert` to restore its before state. Revert requires the transaction’s after revision to still be current. The browser can review the same history. Render destinations are local to the CLI. Save and load paths are absolute paths on the engine host. `save` with no path uses the engine’s sessions directory. Loading replaces the open session and clears its in-memory review and undo history.
+Use `hasBeforeAudio` and `hasAfterAudio` from `history` to check which transaction WAVs are cached. Choose `accept` to keep a change or `revert` to restore its before state. Revert requires the transaction’s after revision to still be current. The browser can review the same history. Render destinations are local to the CLI. Save and load paths are absolute paths on the engine host. `save` with no path uses the engine’s sessions directory. Loading replaces the open session and clears its in-memory review and undo history; it is refused when the open session is unsaved (see above).
 
 ## Cues from the musician
 

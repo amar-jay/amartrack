@@ -124,6 +124,56 @@ int runAmartrackEngineTests() {
     EXPECT(prevWav.existsAsFile() && prevWav.getSize() > 5000, "Preview note WAV should render");
     std::cout << "  PASS: Note preview synthesis verified" << std::endl;
 
+    // 9. Session safety: unsaved-change guard, recovery copy, autosave, ownership, revisions.
+    {
+        std::string backup;
+        EXPECT(!studio.isDirty(), "A freshly loaded session is clean");
+        EXPECT(studio.guardReplace(false, backup).is_null(), "Replacing a clean session is allowed");
+        studio.addMarker("Unsaved work", 4.0, "#ffffff", "musician");
+        EXPECT(studio.isDirty(), "An edit marks the session dirty");
+        auto refused = studio.guardReplace(false, backup);
+        EXPECT(!refused.is_null() && refused["code"] == "unsaved_changes", "Unsaved session must not be replaced without force");
+        EXPECT(studio.guardReplace(true, backup).is_null() && juce::File(backup).existsAsFile(),
+               "Forced replacement writes a recovery copy first");
+        auto autosave = tmpDir.getChildFile("autosave/current.tracktionedit");
+        EXPECT(autosave.existsAsFile() && autosave.loadFileAsString().contains("Unsaved work"),
+               "Autosave mirrors the latest edit");
+
+        auto rev = studio.getSessionState()["revision"].get<int>();
+        EXPECT(studio.checkWrite({{"expectedRevision", rev}}).is_null(), "Matching expectedRevision is admitted");
+        EXPECT(studio.checkWrite({{"expectedRevision", rev - 1}})["code"] == "revision_conflict", "Stale revision is rejected");
+
+        auto begun = studio.beginTransaction("agent", "Owned edit", "");
+        std::string token = begun["transactionToken"];
+        EXPECT(!token.empty(), "Begin returns an ownership token");
+        EXPECT(studio.checkWrite(nlohmann::json::object())["code"] == "transaction_locked", "Writes without the token are locked out");
+        EXPECT(studio.checkWrite({{"transactionToken", token}}).is_null(), "The owner may write");
+        EXPECT(studio.guardReplace(true, backup)["code"] == "transaction_active", "No replacement during a transaction, even forced");
+        nlohmann::json err;
+        EXPECT(!studio.checkTransactionOwner(nlohmann::json::object(), false, err), "Another client cannot commit");
+        EXPECT(studio.checkTransactionOwner(nlohmann::json::object(), true, err), "Force may abort a stale lock");
+        EXPECT(studio.abortTransaction()["ok"].get<bool>(), "Abort succeeds");
+        EXPECT(studio.checkWrite(nlohmann::json::object()).is_null(), "Lock is released after abort");
+        std::cout << "  PASS: Replacement guard, recovery copy, autosave, ownership and revision checks" << std::endl;
+    }
+
+    // 10. Ranged and per-track renders report errors instead of silent audio.
+    {
+        juce::File out;
+        auto bad = studio.renderRange(8.0, 4.0, {}, out);
+        EXPECT(!bad["ok"].get<bool>() && bad["code"] == "render_failed", "Empty range is an error");
+        auto missing = studio.renderRange(0.0, 4.0, {"no_such_track"}, out);
+        EXPECT(!missing["ok"].get<bool>(), "Unknown track is an error");
+        std::string trackId = studio.getSessionState()["tracks"][1]["id"];
+        auto good = studio.renderRange(0.0, 4.0, {trackId}, out);
+        EXPECT(good["ok"].get<bool>() && out.existsAsFile(), "Per-track ranged render succeeds");
+        float peak = 0.0f;
+        for (float p : amartrack::StudioEngine::extractWaveformPeaks(out, 32)) peak = std::max(peak, p);
+        EXPECT(peak > 0.01f, "Per-track ranged render is audible");
+        out.deleteFile();
+        std::cout << "  PASS: Ranged/per-track render and explicit render errors" << std::endl;
+    }
+
     tmpDir.deleteRecursively();
     std::cout << "ALL AMARTRACK TRACKTION ENGINE TESTS PASSED!" << std::endl;
     return 0;

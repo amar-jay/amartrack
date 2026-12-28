@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { writeFile, rename, rm } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { EngineClient } from '../engineClient.js';
+import { analyzeWav } from './audio.js';
 import type { SessionState } from '../types.js';
 
 export interface BeatRange {
@@ -18,6 +19,15 @@ export interface TransactionOptions {
   title: string;
   actor?: 'agent' | 'musician';
   prompt?: string;
+  /** Begin only if the session is still at this revision (what you inspected). */
+  expectedRevision?: number;
+}
+
+export interface RenderOptions extends BeatRange {
+  trackId?: string;
+  trackIds?: string[];
+  /** Seconds per entry of windowRmsDbfs in the returned stats (default 1). */
+  windowSeconds?: number;
 }
 
 interface SessionResult {
@@ -53,10 +63,8 @@ export class Amartrack extends EngineClient {
   private async send<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
     const response = await fetch(`${this.baseUrl}${path}`, {
       method,
-      ...(body === undefined ? {} : {
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      }),
+      headers: { ...this.writeHeaders(), ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
     const text = await response.text();
     let data: { ok?: boolean; error?: string };
@@ -66,7 +74,7 @@ export class Amartrack extends EngineClient {
       throw new Error(`Engine returned non-JSON (${response.status}): ${text.slice(0, 200)}`);
     }
     if (!response.ok || data?.ok === false) {
-      throw new Error(data?.error || `Engine request failed (${method} ${path}, HTTP ${response.status})`);
+      throw EngineClient.failure(data, `Engine request failed (${method} ${path}, HTTP ${response.status})`, response.status);
     }
     return data as T;
   }
@@ -132,9 +140,9 @@ export class Amartrack extends EngineClient {
     return super.newSession(body);
   }
 
-  override loadTemplate(template: string) {
+  override loadTemplate(template: string, options: { force?: boolean } = {}) {
     this.requireOutsideTransaction('loadTemplate');
-    return super.loadTemplate(template);
+    return super.loadTemplate(template, options);
   }
 
   override beginTransaction(actor: string, title: string, prompt = '') {
@@ -147,9 +155,9 @@ export class Amartrack extends EngineClient {
     return super.commitTransaction();
   }
 
-  override abortTransaction() {
+  override abortTransaction(options: { force?: boolean } = {}) {
     this.requireOutsideTransaction('abortTransaction');
-    return super.abortTransaction();
+    return super.abortTransaction(options);
   }
 
   override acceptTransaction(transactionId: string) {
@@ -221,18 +229,36 @@ export class Amartrack extends EngineClient {
     return this.send<SessionResult & { filePath: string }>('/api/session/save', 'POST', { filePath });
   }
 
-  loadSession(filePath: string) {
+  loadSession(filePath: string, options: { force?: boolean } = {}) {
     this.requireOutsideTransaction('loadSession');
-    return this.send<SessionResult>('/api/session/load', 'POST', { filePath });
+    return this.send<SessionResult & { backupPath?: string }>('/api/session/load', 'POST', { filePath, ...options });
   }
 
-  renderWav(filePath: string, { startBeat, endBeat, trackId }: BeatRange & { trackId?: string } = {}) {
+  /** Revision, unsaved-changes flag and active transaction lock. Cheap to poll. */
+  async status() {
+    return (await this.sessionStatus()).status;
+  }
+
+  renderWav(filePath: string, { startBeat, endBeat, trackId, trackIds, windowSeconds }: RenderOptions = {}) {
     validateBeatRange({ startBeat, endBeat });
     const query = new URLSearchParams();
     if (startBeat !== undefined) query.set('startBeat', String(startBeat));
     if (endBeat !== undefined) query.set('endBeat', String(endBeat));
-    if (trackId !== undefined) query.set('trackId', trackId);
-    return this.downloadWav(`/api/audio/mix?${query}`, filePath);
+    for (const id of [...(trackId ? [trackId] : []), ...(trackIds ?? [])]) query.append('trackId', id);
+    return this.downloadWav(`/api/audio/mix?${query}`, filePath, windowSeconds);
+  }
+
+  /** Render each track (or the given ones) to its own WAV in a directory, with stats. */
+  async renderStems(directory: string, { trackIds, ...options }: RenderOptions = {}) {
+    const { session } = await this.getSession();
+    const tracks = session.tracks.filter(track => !trackIds || trackIds.includes(track.id));
+    const stems = [];
+    for (const [index, track] of tracks.entries()) {
+      const safe = track.name.replace(/[^a-zA-Z0-9._-]+/g, '_').slice(0, 40) || 'track';
+      const file = resolve(directory, `${String(index + 1).padStart(2, '0')}-${safe}.wav`);
+      stems.push({ trackId: track.id, name: track.name, muted: track.mute ?? false, ...await this.renderWav(file, { ...options, trackId: track.id }) });
+    }
+    return { revision: session.revision, stems };
   }
 
   renderTransactionWav(filePath: string, transactionId: string, version: 'before' | 'after') {
@@ -240,11 +266,11 @@ export class Amartrack extends EngineClient {
     return this.downloadWav(`/api/audio/transactions/${routePart(transactionId)}/${version}`, filePath);
   }
 
-  private async downloadWav(path: string, filePath: string) {
+  private async downloadWav(path: string, filePath: string, windowSeconds = 1) {
     const response = await fetch(`${this.baseUrl}${path}`);
     if (!response.ok || response.headers.get('content-type')?.split(';')[0] !== 'audio/wav') {
-      const body = await response.json().catch(() => null) as { error?: string } | null;
-      throw new Error(body?.error || `Engine did not return a WAV file (HTTP ${response.status})`);
+      const body = await response.json().catch(() => null) as { error?: string; code?: string } | null;
+      throw EngineClient.failure(body, `Engine did not return a WAV file (HTTP ${response.status})`, response.status);
     }
     const wav = Buffer.from(await response.arrayBuffer());
     if (wav.length < 12 || wav.toString('ascii', 0, 4) !== 'RIFF' || wav.toString('ascii', 8, 12) !== 'WAVE') {
@@ -258,15 +284,22 @@ export class Amartrack extends EngineClient {
     } finally {
       await rm(temporary, { force: true });
     }
-    return { filePath: destination, sizeBytes: wav.length };
+    return { filePath: destination, sizeBytes: wav.length, stats: analyzeWav(wav, windowSeconds) };
   }
 
-  async transaction<T>({ title, actor = 'agent', prompt = '' }: TransactionOptions, edit: (studio: this) => T | Promise<T>) {
+  async transaction<T>({ title, actor = 'agent', prompt = '', expectedRevision }: TransactionOptions, edit: (studio: this) => T | Promise<T>) {
     if (this.runningTransaction) throw new Error('A transaction is already running on this SDK instance');
     if (!title?.trim()) throw new Error('A transaction title is required');
     this.runningTransaction = true;
+    const previousExpectation = this.expectedRevision;
     try {
-      await super.beginTransaction(actor, title, prompt);
+      // The revision check applies to begin; edits inside are protected by the ownership token.
+      this.expectedRevision = expectedRevision ?? previousExpectation;
+      try {
+        await super.beginTransaction(actor, title, prompt);
+      } finally {
+        this.expectedRevision = undefined;
+      }
       try {
         const result = await edit(this);
         const commit = await super.commitTransaction();
@@ -283,6 +316,8 @@ export class Amartrack extends EngineClient {
       }
     } finally {
       this.runningTransaction = false;
+      this.expectedRevision = previousExpectation;
+      this.transactionToken = undefined;
     }
   }
 }

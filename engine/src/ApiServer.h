@@ -34,6 +34,15 @@ private:
     static void sendWavFile(httplib::Response& res, const juce::File& file,
                             const std::string& downloadName = "");
     static json parseBody(const httplib::Request& req);
+    // Sends an engine result, mapping conflict codes to HTTP 409 and render failures to 500.
+    static void sendResult(httplib::Response& res, const json& body);
+    // Collects transactionToken / expectedRevision from headers, query and body.
+    static json writeGuard(const httplib::Request& req, const json& body);
+
+    // Runs a mutation on the engine thread after checking transaction ownership and
+    // expected revision atomically with it.
+    template <typename Fn>
+    json guardedWrite(const json& guard, Fn&& fn);
 
     StudioEngine& engine_;
     Dispatcher dispatch_;

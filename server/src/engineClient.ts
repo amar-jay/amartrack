@@ -1,13 +1,47 @@
 import { SessionState, TransactionRecord } from './types.js';
 
+export interface SessionStatus {
+  sessionId: string;
+  sessionName: string;
+  filePath: string;
+  revision: number;
+  dirty: boolean;
+  lock: { transactionId: string; title: string; actor: string } | null;
+  autosavePath: string;
+}
+
+export class EngineError extends Error {
+  constructor(message: string, readonly code?: string, readonly status?: number, readonly details?: unknown) {
+    super(message);
+    this.name = 'EngineError';
+  }
+}
+
 export class EngineClient {
+  /** Ownership token of the transaction this client began; sent with every write. */
+  transactionToken: string | undefined;
+  /** When set, writes are rejected by the engine unless the session is at this revision. */
+  expectedRevision: number | undefined;
+
   constructor(public readonly baseUrl = process.env.AMARTRACK_ENGINE_URL || 'http://127.0.0.1:48080') {}
+
+  protected writeHeaders(): Record<string, string> {
+    const headers: Record<string, string> = {};
+    if (this.transactionToken) headers['X-Amartrack-Transaction'] = this.transactionToken;
+    if (this.expectedRevision !== undefined) headers['X-Amartrack-Expected-Revision'] = String(this.expectedRevision);
+    return headers;
+  }
+
+  protected static failure(data: any, fallback: string, status: number) {
+    return new EngineError(data?.error || fallback, data?.code, status, data?.status);
+  }
 
   private async request<T>(path: string, init?: RequestInit): Promise<T> {
     const res = await fetch(`${this.baseUrl}${path}`, {
       ...init,
       headers: {
         'Content-Type': 'application/json',
+        ...this.writeHeaders(),
         ...(init?.headers || {}),
       },
     });
@@ -19,7 +53,7 @@ export class EngineClient {
       throw new Error(`Engine returned non-JSON (${res.status}): ${text.slice(0, 200)}`);
     }
     if (!res.ok || data?.ok === false) {
-      throw new Error(data?.error || `Engine HTTP ${res.status}`);
+      throw EngineClient.failure(data, `Engine HTTP ${res.status}`, res.status);
     }
     return data as T;
   }
@@ -36,17 +70,17 @@ export class EngineClient {
     return this.request<{ ok: boolean; history: TransactionRecord[] }>('/api/history');
   }
 
-  newSession(body: { name?: string; tempo?: number; keyRoot?: number; keyScale?: string }) {
-    return this.request<{ ok: boolean; session: SessionState }>('/api/session/new', {
+  newSession(body: { name?: string; tempo?: number; keyRoot?: number; keyScale?: string; force?: boolean }) {
+    return this.request<{ ok: boolean; session: SessionState; backupPath?: string }>('/api/session/new', {
       method: 'POST',
       body: JSON.stringify(body),
     });
   }
 
-  loadTemplate(template: string) {
-    return this.request<{ ok: boolean; session: SessionState }>('/api/session/template', {
+  loadTemplate(template: string, options: { force?: boolean } = {}) {
+    return this.request<{ ok: boolean; session: SessionState; backupPath?: string }>('/api/session/template', {
       method: 'POST',
-      body: JSON.stringify({ template }),
+      body: JSON.stringify({ template, ...options }),
     });
   }
 
@@ -57,25 +91,35 @@ export class EngineClient {
     });
   }
 
-  beginTransaction(actor: string, title: string, prompt = '') {
-    return this.request<{ ok: boolean; transactionId: string; revisionBefore: number }>(
+  async beginTransaction(actor: string, title: string, prompt = '') {
+    const begun = await this.request<{ ok: boolean; transactionId: string; transactionToken?: string; revisionBefore: number }>(
       '/api/transactions/begin',
       { method: 'POST', body: JSON.stringify({ actor, title, prompt }) }
     );
+    this.transactionToken = begun.transactionToken;
+    return begun;
   }
 
-  commitTransaction() {
-    return this.request<{ ok: boolean; transaction: TransactionRecord; session: SessionState }>(
+  async commitTransaction() {
+    const committed = await this.request<{ ok: boolean; transaction: TransactionRecord; session: SessionState }>(
       '/api/transactions/commit',
       { method: 'POST', body: '{}' }
     );
+    this.transactionToken = undefined;
+    return committed;
   }
 
-  abortTransaction() {
-    return this.request<{ ok: boolean; session: SessionState }>('/api/transactions/abort', {
+  async abortTransaction(options: { force?: boolean } = {}) {
+    const aborted = await this.request<{ ok: boolean; session: SessionState }>('/api/transactions/abort', {
       method: 'POST',
-      body: '{}',
+      body: JSON.stringify(options),
     });
+    this.transactionToken = undefined;
+    return aborted;
+  }
+
+  sessionStatus() {
+    return this.request<{ ok: boolean; status: SessionStatus }>('/api/session/status');
   }
 
   acceptTransaction(txId: string) {

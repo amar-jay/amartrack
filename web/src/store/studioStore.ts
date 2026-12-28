@@ -819,7 +819,7 @@ export const useStudioStore = create<StudioStore>((set, get) => {
     loadTemplate: async (template) => {
       resetPlaybackForNewSession();
       const res = await mutate(() =>
-        api<{ session: SessionState }>('/api/engine/session/template', { method: 'POST', ...json({ template }) })
+        api<{ session: SessionState }>('/api/engine/session/template', { method: 'POST', ...json({ template, force: true }) })
       );
       if (res?.session) {
         set(defaultSelection(res.session, null, null));
@@ -829,7 +829,7 @@ export const useStudioStore = create<StudioStore>((set, get) => {
     loadSavedSession: async (filePath) => {
       resetPlaybackForNewSession();
       const res = await mutate(() =>
-        api<{ session: SessionState }>('/api/engine/session/load', { method: 'POST', ...json({ filePath }) })
+        api<{ session: SessionState }>('/api/engine/session/load', { method: 'POST', ...json({ filePath, force: true }) })
       );
       if (res?.session) {
         set(defaultSelection(res.session, null, null));
@@ -839,7 +839,7 @@ export const useStudioStore = create<StudioStore>((set, get) => {
     newSession: async (name, tempo, keyRoot, keyScale) => {
       resetPlaybackForNewSession();
       const res = await mutate(() =>
-        api<{ session: SessionState }>('/api/engine/session/new', { method: 'POST', ...json({ name, tempo, keyRoot, keyScale }) })
+        api<{ session: SessionState }>('/api/engine/session/new', { method: 'POST', ...json({ name, tempo, keyRoot, keyScale, force: true }) })
       );
       if (res?.session) get().toast(`Created “${name}”`, 'success');
     },

@@ -7,6 +7,24 @@ import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { Amartrack } from '../src/cli/sdk.js';
+import { analyzeWav } from '../src/cli/audio.js';
+
+/** 16-bit stereo PCM WAV: `silence` seconds of zeros, then `tone` seconds of a 0.5-amplitude sine. */
+function pcmWav(silence: number, tone: number, sampleRate = 8000) {
+  const frames = Math.round((silence + tone) * sampleRate);
+  const data = Buffer.alloc(frames * 4);
+  for (let frame = Math.round(silence * sampleRate); frame < frames; frame++) {
+    const value = Math.round(0.5 * Math.sin(2 * Math.PI * 440 * frame / sampleRate) * 32767);
+    data.writeInt16LE(value, frame * 4);
+    data.writeInt16LE(value, frame * 4 + 2);
+  }
+  const header = Buffer.alloc(44);
+  header.write('RIFF', 0); header.writeUInt32LE(36 + data.length, 4); header.write('WAVE', 8);
+  header.write('fmt ', 12); header.writeUInt32LE(16, 16); header.writeUInt16LE(1, 20); header.writeUInt16LE(2, 22);
+  header.writeUInt32LE(sampleRate, 24); header.writeUInt32LE(sampleRate * 4, 28); header.writeUInt16LE(4, 32);
+  header.writeUInt16LE(16, 34); header.write('data', 36); header.writeUInt32LE(data.length, 40);
+  return Buffer.concat([header, data]);
+}
 
 async function mockEngine(t: TestContext, handler: (request: IncomingMessage, response: ServerResponse) => unknown) {
   const server = createServer(handler);
@@ -132,7 +150,7 @@ test('SDK reports both the commit and abort errors', async t => {
 });
 
 test('CLI sends the requested rendering range and writes a WAV to the local path', async t => {
-  const wav = Buffer.from('RIFF\x04\x00\x00\x00WAVE');
+  const wav = pcmWav(0.5, 1);
   let requested: URL | undefined;
   const url = await mockEngine(t, (request, response) => {
     requested = new URL(request.url ?? '', 'http://localhost');
@@ -140,15 +158,79 @@ test('CLI sends the requested rendering range and writes a WAV to the local path
     response.end(wav);
   });
   const file = join(await temporaryDirectory(t), 'range.wav');
-  const result = await cli(url, 'render', file, '--start', '8', '--end', '12.5', '--track', 'track-1');
+  const result = await cli(url, 'render', file, '--start', '8', '--end', '12.5', '--track', 'track-1,track-2');
   assert.equal(result.code, 0);
-  assert.deepEqual(JSON.parse(result.stdout), { filePath: file, sizeBytes: wav.length });
+  const rendered = JSON.parse(result.stdout);
+  assert.equal(rendered.filePath, file);
+  assert.equal(rendered.sizeBytes, wav.length);
+  assert.equal(rendered.stats.silent, false);
   assert.equal(requested?.pathname, '/api/audio/mix');
-  assert.deepEqual(Object.fromEntries(requested?.searchParams ?? []), { startBeat: '8', endBeat: '12.5', trackId: 'track-1' });
+  assert.equal(requested?.searchParams.get('startBeat'), '8');
+  assert.equal(requested?.searchParams.get('endBeat'), '12.5');
+  assert.deepEqual(requested?.searchParams.getAll('trackId'), ['track-1', 'track-2']);
   assert.deepEqual(await readFile(file), wav);
 
   const audition = await cli(url, 'render', file, '--transaction', 'tx1', '--version', 'before');
   assert.equal(audition.code, 0);
   assert.equal(requested?.pathname, '/api/audio/transactions/tx1/before');
   assert.deepEqual(await readFile(file), wav);
+});
+
+test('audio stats report level, silence boundaries, and windows', () => {
+  const stats = analyzeWav(pcmWav(0.5, 1), 0.5);
+  assert.equal(stats.durationSeconds, 1.5);
+  assert.equal(stats.channels, 2);
+  assert.ok(Math.abs(stats.peakDbfs - -6) < 0.2, `peak ${stats.peakDbfs}`);
+  assert.equal(stats.silent, false);
+  assert.ok(Math.abs(stats.leadingSilenceSeconds - 0.5) < 0.01);
+  assert.equal(stats.windowRmsDbfs.length, 3);
+  assert.equal(stats.windowRmsDbfs[0], -144);
+  assert.equal(analyzeWav(pcmWav(1, 0)).silent, true);
+});
+
+test('CLI reports a render failure as an error instead of writing a file', async t => {
+  const url = await mockEngine(t, (_request, response) => {
+    response.statusCode = 500;
+    sendJson(response, { ok: false, code: 'render_failed', error: 'Tracktion render failed for beats 0–4' });
+  });
+  const file = join(await temporaryDirectory(t), 'failed.wav');
+  const result = await cli(url, 'render', file, '--end', '4');
+  assert.equal(result.code, 1);
+  assert.equal(JSON.parse(result.stderr).code, 'render_failed');
+  await assert.rejects(readFile(file));
+});
+
+test('SDK sends the transaction token with writes inside its transaction, and expectedRevision on begin', async t => {
+  const seen: { url: string; token?: string; expected?: string }[] = [];
+  const url = await mockEngine(t, (request, response) => {
+    seen.push({
+      url: request.url ?? '',
+      token: request.headers['x-amartrack-transaction'] as string | undefined,
+      expected: request.headers['x-amartrack-expected-revision'] as string | undefined,
+    });
+    if (request.url === '/api/transactions/begin') sendJson(response, { ok: true, transactionId: 'tx1', transactionToken: 'secret' });
+    else sendJson(response, { ok: true });
+  });
+  const studio = new Amartrack(url);
+  await studio.transaction({ title: 'Edit', expectedRevision: 7 }, edit => edit.updateNote('c', 'n', { velocity: 80 }));
+  await studio.deleteMarker('m1');
+  assert.deepEqual(seen, [
+    { url: '/api/transactions/begin', token: undefined, expected: '7' },
+    { url: '/api/clips/c/notes/n', token: 'secret', expected: undefined },
+    { url: '/api/transactions/commit', token: 'secret', expected: undefined },
+    { url: '/api/markers/m1?actor=agent', token: undefined, expected: undefined },
+  ]);
+});
+
+test('CLI surfaces conflict codes and refuses --force for ordinary operations', async t => {
+  const url = await mockEngine(t, (_request, response) => {
+    response.statusCode = 409;
+    sendJson(response, { ok: false, code: 'unsaved_changes', error: 'The open session has unsaved changes', status: { dirty: true } });
+  });
+  const load = await cli(url, 'load', '/x.tracktionedit');
+  assert.equal(load.code, 1);
+  assert.deepEqual(JSON.parse(load.stderr), { ok: false, error: 'The open session has unsaved changes', code: 'unsaved_changes', status: { dirty: true } });
+  const forced = await cli(url, 'call', 'deleteMarker', '["m1"]', '--force');
+  assert.equal(forced.code, 1);
+  assert.match(JSON.parse(forced.stderr).error, /--force only applies/);
 });

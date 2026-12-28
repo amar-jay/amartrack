@@ -3,6 +3,8 @@
 #include "SynthPresets.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <iostream>
 #include <cmath>
 #include <random>
 #include <sstream>
@@ -136,8 +138,13 @@ StudioEngine::StudioEngine(const juce::File& workspaceDir)
     // Pre-generate studio drum kit WAVs so first track creation is instantaneous
     DrumKitGenerator::ensureDrumKit(drumKitDir_, "lofi");
 
-    // Start with a rich, inspiring default template so musicians can press Play right away
-    loadTemplate("lofi_sketch");
+    // Restore the working session from the crash-safe autosave. Only a workspace
+    // without one starts from the default template. Restarting the engine (or its
+    // container) must never replace the musician's session.
+    autosaveFile_ = workspaceDir_.getChildFile("autosave").getChildFile("current.tracktionedit");
+    if (!restoreAutosave()) {
+        loadTemplate("lofi_sketch");
+    }
 }
 
 StudioEngine::~StudioEngine() {
@@ -516,9 +523,188 @@ void StudioEngine::finalizeMutation(const std::string& actor, const std::string&
 }
 
 void StudioEngine::notifyChange() {
+    if (!restoring_ && !diffEngine_.hasActiveTransaction()) {
+        autosave();
+    }
     if (onChange_) {
         onChange_(getSessionState());
     }
+}
+
+// =============================================================================
+// Session Safety: autosave, replacement guards, write ownership
+// =============================================================================
+
+namespace {
+// Media references in an edit may be relative to the edit file. Snapshots written
+// elsewhere (autosave, recovery) must resolve them against the original location.
+void absolutizeSources(juce::ValueTree tree, const juce::File& baseDir) {
+    static const juce::Identifier sourceId("source");
+    if (tree.hasProperty(sourceId)) {
+        auto value = tree.getProperty(sourceId).toString();
+        if (value.isNotEmpty() && !value.startsWith("id:") && !juce::File::isAbsolutePath(value)) {
+            tree.setProperty(sourceId, baseDir.getChildFile(value).getFullPathName(), nullptr);
+        }
+    }
+    for (int i = 0; i < tree.getNumChildren(); ++i) absolutizeSources(tree.getChild(i), baseDir);
+}
+
+bool writeEditSnapshot(const juce::ValueTree& state, const juce::File& baseDir, const juce::File& target) {
+    auto copy = state.createCopy();
+    absolutizeSources(copy, baseDir);
+    auto xml = copy.createXml();
+    if (!xml) return false;
+    target.getParentDirectory().createDirectory();
+    auto temporary = target.getSiblingFile(target.getFileName() + ".tmp");
+    if (!xml->writeTo(temporary)) return false;
+    // rename(2) replaces the previous snapshot atomically.
+    return std::rename(temporary.getFullPathName().toRawUTF8(), target.getFullPathName().toRawUTF8()) == 0;
+}
+} // namespace
+
+void StudioEngine::autosave() {
+    if (!edit_ || autosaveFile_ == juce::File()) return;
+    edit_->flushState();
+    auto state = edit_->state;
+    state.setProperty("amartrackMeta", juce::String(meta_.toJson().dump()), nullptr);
+    json info = {
+        {"filePath", currentEditFile_.getFullPathName().toStdString()},
+        {"revision", revision_},
+        {"dirty", isDirty()},
+        {"savedAt", juce::Time::getCurrentTime().toISO8601(true).toStdString()}
+    };
+    auto copy = state.createCopy();
+    copy.setProperty("amartrackAutosave", juce::String(info.dump()), nullptr);
+    if (!writeEditSnapshot(copy, currentEditFile_.getParentDirectory(), autosaveFile_)) {
+        std::cerr << "[amartrack-engine] WARNING: autosave failed: " << autosaveFile_.getFullPathName() << std::endl;
+    }
+}
+
+bool StudioEngine::restoreAutosave() {
+    if (!autosaveFile_.existsAsFile()) return false;
+    auto loaded = te::loadEditFromFile(*engine_, autosaveFile_, kStudioEditRole);
+    if (!loaded) {
+        // Keep the unreadable file for inspection rather than overwriting it.
+        auto kept = autosaveFile_.getSiblingFile("unreadable-" + juce::String(juce::Time::currentTimeMillis()) + ".tracktionedit");
+        autosaveFile_.moveFileTo(kept);
+        std::cerr << "[amartrack-engine] Autosave could not be parsed; moved to " << kept.getFullPathName() << std::endl;
+        return false;
+    }
+    edit_ = std::move(loaded);
+
+    json info = json::object();
+    try {
+        info = json::parse(edit_->state.getProperty("amartrackAutosave", "{}").toString().toStdString());
+    } catch (...) {}
+    edit_->state.removeProperty("amartrackAutosave", nullptr);
+    try {
+        meta_ = SessionMeta::fromJson(json::parse(edit_->state.getProperty("amartrackMeta", "{}").toString().toStdString()));
+    } catch (...) {
+        meta_ = SessionMeta{};
+    }
+    if (meta_.id.empty()) meta_.id = genId("sess");
+
+    auto path = info.value("filePath", std::string());
+    currentEditFile_ = path.empty() ? sessionsDir_.getChildFile(genId("session") + ".tracktionedit") : juce::File(path);
+
+    for (auto* track : te::getAudioTracks(*edit_)) {
+        for (auto* p : track->pluginList.getPlugins()) {
+            if (auto* sampler = dynamic_cast<te::SamplerPlugin*>(p)) {
+                if (sampler->getNumSounds() == 0) {
+                    std::string preset = track->state.getProperty(kAmarPreset, "drum_kit_lofi").toString().toStdString();
+                    SynthPresets::loadDrumKitIntoSampler(*sampler, drumKitDir_, preset);
+                }
+            }
+        }
+    }
+
+    revision_ = std::max(1, info.value("revision", 1)) + 1;
+    savedRevision_ = info.value("dirty", true) ? -1 : revision_;
+    ++audioRevision_;
+    std::cout << "[amartrack-engine] Restored working session \"" << meta_.name << "\" from autosave"
+              << (isDirty() ? " (unsaved changes)" : "") << std::endl;
+    return true;
+}
+
+json StudioEngine::statusJson() const {
+    json lock = nullptr;
+    if (diffEngine_.hasActiveTransaction()) {
+        lock = {{"transactionId", activeTxId_}, {"title", activeTxTitle_}, {"actor", activeTxActor_}};
+    }
+    return {
+        {"sessionId", meta_.id},
+        {"sessionName", meta_.name},
+        {"filePath", currentEditFile_.getFullPathName().toStdString()},
+        {"revision", revision_},
+        {"dirty", isDirty()},
+        {"lock", lock},
+        {"autosavePath", autosaveFile_.getFullPathName().toStdString()}
+    };
+}
+
+json StudioEngine::guardReplace(bool force, std::string& backupPath) {
+    if (diffEngine_.hasActiveTransaction()) {
+        return {{"ok", false}, {"code", "transaction_active"},
+                {"error", "Cannot replace the session while transaction " + activeTxId_ + " (\"" + activeTxTitle_
+                          + "\") is active. Commit or abort it first."},
+                {"status", statusJson()}};
+    }
+    if (!isDirty() || !edit_) return nullptr;
+    if (!force) {
+        return {{"ok", false}, {"code", "unsaved_changes"},
+                {"error", "The open session \"" + meta_.name + "\" has unsaved changes (revision "
+                          + std::to_string(revision_) + "). Save it first, or pass force to replace it; "
+                          "a recovery copy is kept in sessions/.recovery."},
+                {"status", statusJson()}};
+    }
+    edit_->flushState();
+    auto state = edit_->state.createCopy();
+    state.setProperty("amartrackMeta", juce::String(meta_.toJson().dump()), nullptr);
+    auto stamp = juce::Time::getCurrentTime().formatted("%Y%m%d-%H%M%S").toStdString();
+    auto target = sessionsDir_.getChildFile(".recovery").getChildFile(
+        juce::File::createLegalFileName(juce::String(meta_.name)) + "-" + juce::String(stamp) + "-r"
+        + juce::String(revision_) + ".tracktionedit");
+    if (!writeEditSnapshot(state, currentEditFile_.getParentDirectory(), target)) {
+        return {{"ok", false}, {"code", "backup_failed"},
+                {"error", "Refusing to replace the session: could not write recovery copy to "
+                          + target.getFullPathName().toStdString()}};
+    }
+    backupPath = target.getFullPathName().toStdString();
+    return nullptr;
+}
+
+json StudioEngine::checkWrite(const json& guard) const {
+    if (diffEngine_.hasActiveTransaction() && !activeTxToken_.empty()) {
+        auto token = guard.is_object() && guard.contains("transactionToken") && guard["transactionToken"].is_string()
+            ? guard["transactionToken"].get<std::string>() : std::string();
+        if (token != activeTxToken_) {
+            return {{"ok", false}, {"code", "transaction_locked"},
+                    {"error", "The session is locked by transaction " + activeTxId_ + " (\"" + activeTxTitle_
+                              + "\", " + activeTxActor_ + "). Wait for it to finish, or abort it with force."},
+                    {"status", statusJson()}};
+        }
+    }
+    if (guard.is_object() && guard.contains("expectedRevision") && !guard["expectedRevision"].is_null()) {
+        int expected = guard["expectedRevision"].is_number_integer() ? guard["expectedRevision"].get<int>() : -1;
+        if (expected != revision_) {
+            return {{"ok", false}, {"code", "revision_conflict"},
+                    {"error", "Expected session revision " + guard["expectedRevision"].dump() + " but it is at "
+                              + std::to_string(revision_) + ". Re-inspect the session and retry."},
+                    {"status", statusJson()}};
+        }
+    }
+    return nullptr;
+}
+
+bool StudioEngine::checkTransactionOwner(const json& guard, bool force, json& error) const {
+    if (!diffEngine_.hasActiveTransaction() || activeTxToken_.empty() || force) return true;
+    auto token = guard.value("transactionToken", std::string());
+    if (token == activeTxToken_) return true;
+    error = {{"ok", false}, {"code", "transaction_locked"},
+             {"error", "Transaction " + activeTxId_ + " (\"" + activeTxTitle_ + "\") belongs to another client. "
+                       "Pass its transactionToken, or force to abort it."},
+             {"status", statusJson()}};
+    return false;
 }
 
 json StudioEngine::beginTransaction(const std::string& actor, const std::string& title,
@@ -533,7 +719,7 @@ json StudioEngine::beginTransaction(const std::string& actor, const std::string&
     // Render and cache the "Before" audio mix so the musician can A/B audition immediately!
     juce::File beforeAudioFile = renderCacheDir_.getChildFile("before_rev_" + std::to_string(revision_) + ".wav");
     std::string beforeAudioPath;
-    if (renderEditRangeToFile(beforeAudioFile, 0.0, computeSessionLengthBeats())) {
+    if (renderEditRangeToFile(beforeAudioFile, 0.0, computeSessionLengthBeats()).empty()) {
         beforeAudioPath = beforeAudioFile.getFullPathName().toStdString();
     }
 
@@ -541,7 +727,15 @@ json StudioEngine::beginTransaction(const std::string& actor, const std::string&
         actor, title, prompt, revision_,
         beforeState, beforeXml, beforeMeta, beforeAudioPath);
 
-    return {{"ok", true}, {"transactionId", txId}, {"revisionBefore", revision_}};
+    // The token identifies the owner. While the transaction is active, the HTTP API
+    // only admits writes, commit and abort that present it.
+    activeTxToken_ = juce::Uuid().toString().toStdString();
+    activeTxId_ = txId;
+    activeTxTitle_ = title;
+    activeTxActor_ = actor;
+
+    return {{"ok", true}, {"transactionId", txId}, {"transactionToken", activeTxToken_},
+            {"revisionBefore", revision_}};
 }
 
 json StudioEngine::commitTransaction() {
@@ -563,7 +757,7 @@ json StudioEngine::commitTransaction() {
     // Render and cache "After" audio for instant A/B auditioning
     juce::File afterAudioFile = renderCacheDir_.getChildFile("after_" + active.id + ".wav");
     std::string afterAudioPath;
-    if (renderEditRangeToFile(afterAudioFile, 0.0, computeSessionLengthBeats())) {
+    if (renderEditRangeToFile(afterAudioFile, 0.0, computeSessionLengthBeats()).empty()) {
         afterAudioPath = afterAudioFile.getFullPathName().toStdString();
         // Also populate current mix cache so Playback is instant!
         cachedMixFile_ = afterAudioFile;
@@ -571,6 +765,8 @@ json StudioEngine::commitTransaction() {
     }
 
     auto committed = diffEngine_.commitTransaction(revision_, afterState, afterXml, afterMeta, afterAudioPath);
+    activeTxToken_.clear();
+    activeTxId_.clear();
     notifyChange();
 
     return {
@@ -586,6 +782,8 @@ json StudioEngine::abortTransaction() {
     }
     auto active = *diffEngine_.activeTransaction();
     diffEngine_.abortTransaction();
+    activeTxToken_.clear();
+    activeTxId_.clear();
     restoreFromSnapshot(active.beforeEditXml, active.beforeMeta);
     ++revision_;
     ++audioRevision_;
@@ -710,7 +908,10 @@ json StudioEngine::newSession(const std::string& name, double tempo,
     diffEngine_.clear();
     undoStack_.clear();
     redoStack_.clear();
-    revision_ = 1;
+    // Revisions stay monotonic across session replacement so that a stale
+    // expectedRevision can never match a different session.
+    ++revision_;
+    savedRevision_ = revision_;
     ++audioRevision_;
     notifyChange();
 
@@ -718,6 +919,23 @@ json StudioEngine::newSession(const std::string& name, double tempo,
 }
 
 json StudioEngine::loadTemplate(const std::string& templateName) {
+    struct RestoreFlag {
+        bool& flag;
+        bool previous;
+        explicit RestoreFlag(bool& f) : flag(f), previous(f) { flag = true; }
+        ~RestoreFlag() { flag = previous; }
+    };
+    {
+        RestoreFlag building(restoring_);
+        auto out = buildTemplate(templateName);
+        if (!out.value("ok", false)) return out;
+    }
+    savedRevision_ = revision_;
+    notifyChange();
+    return {{"ok", true}, {"session", getSessionState()}};
+}
+
+json StudioEngine::buildTemplate(const std::string& templateName) {
     if (templateName == "empty") {
         newSession("Blank Studio Session", 100.0, 0, "minor");
         return {{"ok", true}, {"session", getSessionState()}};
@@ -785,9 +1003,8 @@ json StudioEngine::loadTemplate(const std::string& templateName) {
         diffEngine_.clear();
         undoStack_.clear();
         redoStack_.clear();
-        revision_ = 1;
+        ++revision_;
         ++audioRevision_;
-        notifyChange();
         return {{"ok", true}, {"session", getSessionState()}};
     }
 
@@ -885,9 +1102,8 @@ json StudioEngine::loadTemplate(const std::string& templateName) {
     diffEngine_.clear();
     undoStack_.clear();
     redoStack_.clear();
-    revision_ = 1;
+    ++revision_;
     ++audioRevision_;
-    notifyChange();
     return {{"ok", true}, {"session", getSessionState()}};
 }
 
@@ -904,6 +1120,8 @@ json StudioEngine::saveSessionToFile(const std::string& filePath) {
     bool ok = te::EditFileOperations(*edit_).saveAs(target, true);
     if (ok) {
         currentEditFile_ = target;
+        savedRevision_ = revision_;
+        autosave();
     }
     return {
         {"ok", ok},
@@ -941,6 +1159,7 @@ json StudioEngine::loadSessionFromFile(const std::string& filePath) {
     undoStack_.clear();
     redoStack_.clear();
     ++revision_;
+    savedRevision_ = revision_;
     ++audioRevision_;
     notifyChange();
     return {{"ok", true}, {"session", getSessionState()}};
@@ -1824,40 +2043,26 @@ void StudioEngine::writeSilentWav(const juce::File& destFile, double durationSec
     }
 }
 
-bool StudioEngine::renderEditRangeToFile(const juce::File& destFile, double startBeat, double endBeat,
-                                         const std::vector<std::string>& onlyTrackIds) {
-    if (!edit_) return false;
+std::string StudioEngine::renderEditRangeToFile(const juce::File& destFile, double startBeat, double endBeat,
+                                                const std::vector<std::string>& onlyTrackIds) {
+    if (!edit_) return "No session is open";
     destFile.getParentDirectory().createDirectory();
     if (destFile.existsAsFile()) destFile.deleteFile();
 
+    const double sessionLength = computeSessionLengthBeats();
     double startB = std::max(0.0, startBeat);
-    double endB = (endBeat > startB) ? endBeat : computeSessionLengthBeats();
+    double endB = (endBeat >= 0.0) ? endBeat : sessionLength;
+    if (!(endB > startB)) {
+        return "Render range is empty: startBeat " + juce::String(startB).toStdString()
+             + " must be before endBeat " + juce::String(endB).toStdString()
+             + " (session length " + juce::String(sessionLength).toStdString() + " beats)";
+    }
     auto startTime = edit_->tempoSequence.toTime(te::BeatPosition::fromBeats(startB));
     auto endTime = edit_->tempoSequence.toTime(te::BeatPosition::fromBeats(endB));
-    double durationSec = std::max(0.5, (endTime - startTime).inSeconds());
+    double durationSec = (endTime - startTime).inSeconds();
 
     auto allTracks = te::getAllTracks(*edit_);
     juce::BigInteger tracksToDo;
-    if (onlyTrackIds.empty()) {
-        for (int i = 0; i < allTracks.size(); ++i) {
-            if (auto* at = dynamic_cast<te::AudioTrack*>(allTracks[i])) {
-                if (!at->isMuted(false)) {
-                    tracksToDo.setBit(i);
-                }
-            }
-        }
-    } else {
-        std::unordered_set<std::string> wanted(onlyTrackIds.begin(), onlyTrackIds.end());
-        for (int i = 0; i < allTracks.size(); ++i) {
-            if (auto* at = dynamic_cast<te::AudioTrack*>(allTracks[i])) {
-                if (wanted.count(ensureTrackId(*at))) {
-                    tracksToDo.setBit(i);
-                }
-            }
-        }
-    }
-
-    // Check if any track is soloed — honor Tracktion solo semantics when rendering all tracks
     if (onlyTrackIds.empty()) {
         bool anySolo = false;
         for (int i = 0; i < allTracks.size(); ++i) {
@@ -1865,19 +2070,33 @@ bool StudioEngine::renderEditRangeToFile(const juce::File& destFile, double star
                 if (at->isSolo(false)) { anySolo = true; break; }
             }
         }
-        if (anySolo) {
-            tracksToDo.clear();
-            for (int i = 0; i < allTracks.size(); ++i) {
-                if (auto* at = dynamic_cast<te::AudioTrack*>(allTracks[i])) {
-                    if (at->isSolo(false)) tracksToDo.setBit(i);
+        // Honour Tracktion solo semantics when rendering the whole mix.
+        for (int i = 0; i < allTracks.size(); ++i) {
+            if (auto* at = dynamic_cast<te::AudioTrack*>(allTracks[i])) {
+                if (anySolo ? at->isSolo(false) : !at->isMuted(false)) tracksToDo.setBit(i);
+            }
+        }
+    } else {
+        std::unordered_set<std::string> wanted(onlyTrackIds.begin(), onlyTrackIds.end());
+        std::unordered_set<std::string> found;
+        for (int i = 0; i < allTracks.size(); ++i) {
+            if (auto* at = dynamic_cast<te::AudioTrack*>(allTracks[i])) {
+                auto id = ensureTrackId(*at);
+                if (wanted.count(id)) {
+                    tracksToDo.setBit(i);
+                    found.insert(id);
                 }
             }
+        }
+        for (const auto& id : onlyTrackIds) {
+            if (!found.count(id)) return "Track not found: " + id;
         }
     }
 
     if (tracksToDo.isZero()) {
+        // Intentional silence: every track is muted, or the session has no tracks.
         writeSilentWav(destFile, durationSec);
-        return destFile.existsAsFile();
+        return destFile.existsAsFile() ? "" : "Failed to write silent WAV";
     }
 
     te::Renderer::Parameters params(*edit_);
@@ -1895,34 +2114,55 @@ bool StudioEngine::renderEditRangeToFile(const juce::File& destFile, double star
 
     auto rendered = te::Renderer::renderToFile("Rendering Amartrack Mix", params);
     if (!rendered.existsAsFile() || rendered.getSize() < 100) {
-        writeSilentWav(destFile, durationSec);
+        destFile.deleteFile();
+        // Never substitute silence for a failed render: the caller must see the failure.
+        return "Tracktion render failed for beats " + juce::String(startB).toStdString()
+             + "–" + juce::String(endB).toStdString();
     }
-    return destFile.existsAsFile();
+    return "";
 }
 
 juce::File StudioEngine::renderCurrentMix(double startBeat, double endBeat,
                                           const std::vector<std::string>& onlyTrackIds) {
+    juce::File out;
+    renderRange(startBeat, endBeat, onlyTrackIds, out);
+    return out;
+}
+
+json StudioEngine::renderRange(double startBeat, double endBeat, const std::vector<std::string>& onlyTrackIds,
+                               juce::File& outFile) {
     bool isFullDefaultMix = (startBeat <= 0.001 && endBeat < 0.0 && onlyTrackIds.empty());
     if (isFullDefaultMix && cachedMixAudioRevision_ == audioRevision_ && cachedMixFile_.existsAsFile()) {
-        return cachedMixFile_;
+        outFile = cachedMixFile_;
+        return {{"ok", true}, {"cached", true}};
     }
 
-    juce::File outFile = isFullDefaultMix
+    // Each custom render gets its own file so concurrent requests never read
+    // each other's output; callers delete these after sending them.
+    outFile = isFullDefaultMix
         ? renderCacheDir_.getChildFile("mix_rev_" + std::to_string(audioRevision_) + ".wav")
-        : renderCacheDir_.getChildFile("mix_custom_" + std::to_string(audioRevision_) + ".wav");
+        : renderCacheDir_.getChildFile("range_" + std::to_string(audioRevision_) + "_" + genId("r") + ".wav");
 
-    renderEditRangeToFile(outFile, startBeat, endBeat, onlyTrackIds);
-
+    auto error = renderEditRangeToFile(outFile, startBeat, endBeat, onlyTrackIds);
+    if (!error.empty()) {
+        outFile = juce::File();
+        return {{"ok", false}, {"code", "render_failed"}, {"error", error}};
+    }
     if (isFullDefaultMix) {
         cachedMixFile_ = outFile;
         cachedMixAudioRevision_ = audioRevision_;
     }
-    return outFile;
+    return {{"ok", true}, {"cached", false}, {"temporary", !isFullDefaultMix}};
 }
 
 juce::File StudioEngine::getTransactionAudio(const std::string& txId, bool beforeVersion) {
+    std::string error;
+    return getTransactionAudio(txId, beforeVersion, error);
+}
+
+juce::File StudioEngine::getTransactionAudio(const std::string& txId, bool beforeVersion, std::string& error) {
     const auto* tx = diffEngine_.findTransaction(txId);
-    if (!tx) return {};
+    if (!tx) { error = "Transaction not found: " + txId; return {}; }
     std::string path = beforeVersion ? tx->beforeAudioPath : tx->afterAudioPath;
     if (!path.empty()) {
         juce::File f(path);
@@ -1931,14 +2171,14 @@ juce::File StudioEngine::getTransactionAudio(const std::string& txId, bool befor
 
     // Lazily render on-demand from stored XML snapshot if not yet cached!
     const std::string& xml = beforeVersion ? tx->beforeEditXml : tx->afterEditXml;
-    if (xml.empty()) return {};
+    if (xml.empty()) { error = "Transaction has no stored snapshot to render"; return {}; }
     auto parsed = juce::XmlDocument::parse(juce::String(xml));
-    if (!parsed) return {};
+    if (!parsed) { error = "Transaction snapshot is not valid XML"; return {}; }
     auto tree = juce::ValueTree::fromXml(*parsed);
-    if (!tree.isValid()) return {};
+    if (!tree.isValid()) { error = "Transaction snapshot is not a valid edit"; return {}; }
 
     auto tempEdit = te::loadEditFromState(*engine_, tree, kStudioEditRole);
-    if (!tempEdit) return {};
+    if (!tempEdit) { error = "Failed to load transaction snapshot"; return {}; }
 
     // Rehydrate sampler sounds for the temporary edit
     for (auto* track : te::getAudioTracks(*tempEdit)) {
@@ -1961,23 +2201,29 @@ juce::File StudioEngine::getTransactionAudio(const std::string& txId, bool befor
             if (!at->isMuted(false)) tracksToDo.setBit(i);
         }
     }
-
-    te::Renderer::Parameters params(*tempEdit);
-    params.destFile = outFile;
-    params.audioFormat = engine_->getAudioFileFormatManager().getWavFormat();
-    params.bitDepth = 16;
-    params.sampleRateForAudio = 44100.0;
-    params.blockSizeForAudio = 512;
-    params.time = {te::TimePosition::fromSeconds(0.0), endTime};
-    params.tracksToDo = tracksToDo;
-    params.usePlugins = true;
-    params.useMasterPlugins = true;
-    params.canRenderInMono = false;
-    params.checkNodesForAudio = false;
-
-    te::Renderer::renderToFile("Rendering A/B Snapshot", params);
-    if (!outFile.existsAsFile() || outFile.getSize() < 100) {
+    if (tracksToDo.isZero()) {
         writeSilentWav(outFile, endTime.inSeconds());
+    } else {
+        te::Renderer::Parameters params(*tempEdit);
+        params.destFile = outFile;
+        params.audioFormat = engine_->getAudioFileFormatManager().getWavFormat();
+        params.bitDepth = 16;
+        params.sampleRateForAudio = 44100.0;
+        params.blockSizeForAudio = 512;
+        params.time = {te::TimePosition::fromSeconds(0.0), endTime};
+        params.tracksToDo = tracksToDo;
+        params.usePlugins = true;
+        params.useMasterPlugins = true;
+        params.canRenderInMono = false;
+        params.checkNodesForAudio = false;
+
+        te::Renderer::renderToFile("Rendering A/B Snapshot", params);
+        if (!outFile.existsAsFile() || outFile.getSize() < 100) {
+            outFile.deleteFile();
+            error = std::string("Tracktion render failed for the ") + (beforeVersion ? "before" : "after")
+                  + " version of " + txId;
+            return {};
+        }
     }
 
     if (beforeVersion) diffEngine_.setBeforeAudioPath(txId, outFile.getFullPathName().toStdString());

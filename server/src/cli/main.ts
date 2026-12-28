@@ -11,7 +11,8 @@ const help = `Amartrack CLI
 Usage: npm run --silent cli -- <command> [arguments] [options]
 
 Commands
-  health                               Check engine connectivity
+  health                               Check engine connectivity (includes session status)
+  status                               Revision, unsaved changes, and the active transaction lock
   session | inspect                    Read the full session and review history
   tracks [--track ID] [beat range]     Read tracks and their clips
   clips [--track ID] [--clip ID] [beat range]
@@ -19,7 +20,8 @@ Commands
   notes [--track ID] [--clip ID] [beat range]
                                        Read notes with sequence and timeline coordinates
   operations                           List callable mutations and argument signatures
-  call OP [JSON_ARRAY|-]               Call a named mutation, optionally reading JSON from stdin
+  call OP [JSON_ARRAY|-] [--expect-revision N] [--force]
+                                       Call a named mutation, optionally reading JSON from stdin
   run FILE.mjs [-- SCRIPT_ARGS...]      Run a JavaScript module with the scripting SDK
   cues [--all]                         List the musician's open cues (marks, notes, samples)
   cue-ack CUE_ID                       Mark a cue as seen (shown to the musician)
@@ -29,9 +31,11 @@ Commands
   revert TRANSACTION_ID                Revert the current transaction revision
   saved                                List saved sessions on the engine
   save [ENGINE_FILE_PATH]              Save the current session
-  load ENGINE_FILE_PATH                Load a saved session
-  render OUTPUT.wav [--track ID] [beat range]
-                                       Write the rendered WAV to a local file
+  load ENGINE_FILE_PATH [--force]      Load a saved session (refused if the open one is unsaved)
+  render OUTPUT.wav [--track ID[,ID...]] [beat range] [--window SECONDS]
+                                       Write the rendered WAV to a local file and report audio stats
+  stems DIRECTORY [--track ID[,ID...]] [beat range]
+                                       Render each track to its own WAV, with audio stats
   render OUTPUT.wav --transaction ID --version before|after
                                        Download a cached transaction audition
 
@@ -39,6 +43,8 @@ Options
   --start BEAT, --end BEAT              Absolute beat range with an exclusive end
   --server-url URL                      Override AMARTRACK_SERVER_URL for cues (default http://127.0.0.1:48090)
   --engine-url URL                      Override AMARTRACK_ENGINE_URL (default http://127.0.0.1:48080)
+  --force                              Replace a session that has unsaved changes (a recovery copy is kept)
+  --expect-revision N                  Reject the write unless the session is still at revision N
   --help, -h                           Show help
 
 Commands return JSON on stdout. Errors go to stderr with a nonzero exit status.
@@ -103,6 +109,9 @@ async function execute(argv: string[]) {
       clip: { type: 'string' },
       transaction: { type: 'string' },
       version: { type: 'string' },
+      window: { type: 'string' },
+      force: { type: 'boolean' },
+      'expect-revision': { type: 'string' },
       help: { type: 'boolean', short: 'h' },
     },
   });
@@ -118,23 +127,33 @@ async function execute(argv: string[]) {
     if (args.length < min || args.length > max || args.some(arg => !arg.trim())) {
       throw new Error(`Invalid arguments for ${command}. Use --help for usage.`);
     }
-    for (const key of ['start', 'end', 'track', 'clip', 'transaction', 'version'] as const) {
+    for (const key of ['start', 'end', 'track', 'clip', 'transaction', 'version', 'window', 'expect-revision'] as const) {
       if (values[key] !== undefined && !options.includes(key)) throw new Error(`--${key} is unavailable for ${command}`);
       if (values[key] !== undefined && !values[key].trim()) throw new Error(`--${key} requires a value`);
     }
     if (scriptArgs.length && command !== 'run') throw new Error('Arguments after -- are only available to run');
+    if (values.force && !options.includes('force')) throw new Error(`--force is unavailable for ${command}`);
+  }
+  const trackList = values.track?.split(',').map(id => id.trim()).filter(Boolean);
+  const windowSeconds = values.window === undefined ? undefined : Number(values.window);
+  if (windowSeconds !== undefined && !(windowSeconds > 0)) throw new Error('--window must be a positive number of seconds');
+  if (values['expect-revision'] !== undefined) {
+    const expected = Number(values['expect-revision']);
+    if (!Number.isInteger(expected)) throw new Error('--expect-revision must be an integer');
+    studio.expectedRevision = expected;
   }
 
   let result: unknown;
   switch (command) {
     case 'health': check(0); result = await studio.health(); break;
+    case 'status': check(0); result = { ok: true, status: await studio.status() }; break;
     case 'inspect':
     case 'session': check(0); result = await studio.getSession(); break;
     case 'tracks': check(0, 0, ['start', 'end', 'track']); result = await studio.inspectTracks({ ...range, trackId: values.track }); break;
     case 'clips': check(0, 0, ['start', 'end', 'track', 'clip']); result = await studio.inspectClips(selection); break;
     case 'notes': check(0, 0, ['start', 'end', 'track', 'clip']); result = await studio.inspectNotes(selection); break;
     case 'operations': check(0); result = { operations: listOperations() }; break;
-    case 'call': check(1, 2); result = await callOperation(studio, args[0], await readJsonArgument(args[1])); break;
+    case 'call': check(1, 2, ['expect-revision', 'force']); result = await callOperation(studio, args[0], await readJsonArgument(args[1]), { force: values.force }); break;
     case 'run': check(1); result = await runScript(studio, args[0], scriptArgs); break;
     case 'cues': check(0); result = await cueRequest(serverUrl, `/api/cues${values.all ? '?all=1' : ''}`); break;
     case 'cue-ack': check(1); result = await cueRequest(serverUrl, `/api/cues/${encodeURIComponent(args[0])}`, { status: 'seen' }); break;
@@ -144,7 +163,8 @@ async function execute(argv: string[]) {
     case 'revert': check(1); result = await studio.revertTransaction(args[0]); break;
     case 'saved': check(0); result = await studio.listSavedSessions(); break;
     case 'save': check(0, 1); result = await studio.saveSession(args[0]); break;
-    case 'load': check(1); result = await studio.loadSession(args[0]); break;
+    case 'load': check(1, 1, ['force']); result = await studio.loadSession(args[0], { force: values.force }); break;
+    case 'stems': check(1, 1, ['start', 'end', 'track', 'window']); result = await studio.renderStems(args[0], { ...range, trackIds: trackList, windowSeconds }); break;
     case 'render': {
       if (values.transaction !== undefined || values.version !== undefined) {
         check(1, 1, ['transaction', 'version']);
@@ -154,8 +174,8 @@ async function execute(argv: string[]) {
         }
         result = await studio.renderTransactionWav(args[0], transaction, version);
       } else {
-        check(1, 1, ['start', 'end', 'track']);
-        result = await studio.renderWav(args[0], { ...range, trackId: values.track });
+        check(1, 1, ['start', 'end', 'track', 'window']);
+        result = await studio.renderWav(args[0], { ...range, trackIds: trackList, windowSeconds });
       }
       break;
     }
@@ -168,6 +188,7 @@ try {
   await execute(process.argv.slice(2));
 } catch (error) {
   const message = error instanceof Error ? error.message : String(error);
-  process.stderr.write(`${JSON.stringify({ ok: false, error: message })}\n`);
+  const { code, details } = (error ?? {}) as { code?: string; details?: unknown };
+  process.stderr.write(`${JSON.stringify({ ok: false, error: message, ...(code ? { code } : {}), ...(details ? { status: details } : {}) })}\n`);
   process.exitCode = 1;
 }

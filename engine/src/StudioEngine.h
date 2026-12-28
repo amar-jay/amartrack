@@ -63,6 +63,25 @@ public:
     json loadSessionFromFile(const std::string& filePath);
     json listSavedSessions() const;
 
+    // Session-replacement guard. Refuses while a transaction is active, or when the
+    // open session has unsaved changes and force is false. When replacement goes
+    // ahead with unsaved changes, the current session is copied to sessions/.recovery
+    // first and its path is written to backupPath. Returns null when allowed.
+    json guardReplace(bool force, std::string& backupPath);
+    bool isDirty() const { return revision_ != savedRevision_; }
+    json statusJson() const;
+
+    // Write access control. guard may contain "transactionToken" (string) and
+    // "expectedRevision" (int). Returns null if the write may proceed, otherwise an
+    // error object with a machine-readable "code".
+    json checkWrite(const json& guard) const;
+    bool checkTransactionOwner(const json& guard, bool force, json& error) const;
+
+    // Crash safety: the working session is mirrored to workspace/autosave after
+    // every change and restored on startup instead of loading a template.
+    bool restoreAutosave();
+    void autosave();
+
     // Transport & global settings
     json setTempo(double bpm, const std::string& actor = "musician");
     json setTimeSignature(int numerator, int denominator, const std::string& actor = "musician");
@@ -150,6 +169,7 @@ public:
     static std::vector<float> extractWaveformPeaks(const juce::File& wavFile, int numBuckets = 256);
 
 private:
+    json buildTemplate(const std::string& templateName);
     std::string exportEditXml() const;
     bool restoreFromSnapshot(const std::string& editXml, const json& metaJson);
     void pushUndoPoint(const std::string& editXml, const json& metaJson, int rev);
@@ -172,8 +192,16 @@ private:
     json serializeClip(te::Clip& clip, const std::string& trackId) const;
     json serializePlugin(te::Plugin& plugin) const;
 
-    bool renderEditRangeToFile(const juce::File& destFile, double startBeat, double endBeat,
-                               const std::vector<std::string>& onlyTrackIds = {});
+    // Returns an empty string on success, otherwise a human-readable render error.
+    std::string renderEditRangeToFile(const juce::File& destFile, double startBeat, double endBeat,
+                                      const std::vector<std::string>& onlyTrackIds = {});
+public:
+    // Ranged/per-track render for listening. Returns {ok, file} or {ok:false, error}.
+    // Custom renders use unique files; the caller may delete them after use.
+    json renderRange(double startBeat, double endBeat, const std::vector<std::string>& onlyTrackIds,
+                     juce::File& outFile);
+    juce::File getTransactionAudio(const std::string& txId, bool beforeVersion, std::string& error);
+private:
     void writeSilentWav(const juce::File& destFile, double durationSec) const;
 
     juce::File workspaceDir_;
@@ -188,6 +216,13 @@ private:
     juce::File currentEditFile_;
 
     int revision_ = 1;
+    int savedRevision_ = 1;
+    juce::File autosaveFile_;
+    bool restoring_ = false;
+    std::string activeTxToken_;
+    std::string activeTxId_;
+    std::string activeTxTitle_;
+    std::string activeTxActor_;
     int audioRevision_ = 1;
     int cachedMixAudioRevision_ = -1;
     juce::File cachedMixFile_;

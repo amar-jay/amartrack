@@ -2,7 +2,7 @@ import type { Amartrack } from './sdk.js';
 
 const operations = {
   newSession: ['options:object?'],
-  loadTemplate: ['template:string'],
+  loadTemplate: ['template:string', 'options:object?'],
   updateSession: ['patch:object'],
   addTrack: ['track:object'],
   updateTrack: ['trackId:string', 'patch:object'],
@@ -25,6 +25,7 @@ const operations = {
   removePlugin: ['trackId:string', 'pluginId:string', 'actor:string?'],
   addMarker: ['name:string', 'beat:number', 'color:string?', 'actor:string?'],
   deleteMarker: ['markerId:string', 'actor:string?'],
+  abortTransaction: ['options:object?'],
   undo: [],
   redo: [],
 } satisfies Partial<Record<keyof Amartrack, string[]>>;
@@ -45,7 +46,7 @@ export function listOperations() {
   return Object.entries(operations).map(([name, arguments_]) => ({ name, arguments: arguments_ }));
 }
 
-export function callOperation(studio: Amartrack, name: string, args: unknown) {
+export function callOperation(studio: Amartrack, name: string, args: unknown, { force = false } = {}) {
   if (!Object.hasOwn(operations, name)) throw new Error(`Unknown operation: ${name}. Use operations to list supported names.`);
   const operationName = name as keyof typeof operations;
   const signature = operations[operationName];
@@ -65,5 +66,10 @@ export function callOperation(studio: Amartrack, name: string, args: unknown) {
     }
   }
   if (operationName === 'newSession' && values[0] === undefined) values[0] = {};
+  if (force) {
+    if (operationName === 'newSession') values[0] = { ...(values[0] as object), force: true };
+    else if (operationName === 'loadTemplate') values[1] = { ...(values[1] as object | undefined), force: true };
+    else throw new Error(`--force only applies to newSession, loadTemplate and load`);
+  }
   return Reflect.apply(studio[operationName], studio, values) as Promise<unknown>;
 }
