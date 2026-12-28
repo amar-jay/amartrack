@@ -26,3 +26,4 @@ sessions/
 *.swp
 .env
 .env.local
+*.tsbuildinfo

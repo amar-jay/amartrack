@@ -1,0 +1,93 @@
+name: CI
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  server:
+    name: Server, CLI and SDK
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: server/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - run: npm run build
+      - run: npm test
+      - name: CLI entry point starts
+        run: |
+          node dist/cli/amartrack.js --help > /dev/null
+          node dist/cli/amartrack.js doctor --json || true
+
+  web:
+    name: Web studio
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - name: Type-check and build
+        run: npm run build
+
+  changes:
+    name: Detect engine changes
+    runs-on: ubuntu-latest
+    outputs:
+      engine: ${{ steps.filter.outputs.engine }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            engine:
+              - 'engine/**'
+              - 'CMakeLists.txt'
+              - 'Dockerfile'
+              - 'scripts/fetch_deps.sh'
+              - '.github/workflows/ci.yml'
+
+  engine:
+    name: Engine build and tests
+    needs: changes
+    if: needs.changes.outputs.engine == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch Tracktion Engine and headers
+        run: bash scripts/fetch_deps.sh
+      - uses: docker/setup-buildx-action@v3
+      - name: Build engine stage
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: engine
+          load: true
+          tags: amartrack-engine:ci
+          build-args: JOBS=4
+          cache-from: type=gha,scope=engine
+          cache-to: type=gha,scope=engine,mode=max
+      - name: Run engine tests
+        run: |
+          docker run --rm amartrack-engine:ci bash -c \
+            'cd /src && timeout 300 build/engine/amartrack-engine_artefacts/Release/amartrack-engine --test'
