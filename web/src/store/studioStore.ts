@@ -69,6 +69,14 @@ export interface Mark {
   end: number;
 }
 
+/** The engine's session status: revision, unsaved changes, and the agent's transaction lock. */
+export interface EngineStatus {
+  revision: number;
+  dirty: boolean;
+  lock: { transactionId: string; title: string; actor: string } | null;
+  filePath?: string;
+}
+
 type NoteInput = Omit<MidiNote, 'id'> & { id?: string };
 
 interface StudioStore {
@@ -86,6 +94,8 @@ interface StudioStore {
   auditionMode: AuditionMode;
   reviewTxId: string | null;
   agent: AgentPresence;
+  /** Null until the engine reports status (older engines never do). */
+  engineStatus: EngineStatus | null;
 
   selectedTrackId: string | null;
   selectedClipId: string | null;
@@ -124,6 +134,7 @@ interface StudioStore {
   setRailTab: (tab: 'cues' | 'review' | 'history') => void;
   setMark: (mark: Mark | null) => void;
   fetchCues: () => Promise<void>;
+  refreshStatus: () => Promise<void>;
   addCue: (cue: Partial<Cue> & { text: string }) => Promise<void>;
   updateCue: (id: string, patch: Partial<Cue>) => Promise<void>;
   deleteCue: (id: string) => Promise<void>;
@@ -198,7 +209,11 @@ interface StudioStore {
   deleteMarker: (markerId: string) => Promise<void>;
 }
 
-class ApiError extends Error {}
+class ApiError extends Error {
+  constructor(message: string, readonly code?: string, readonly body?: Record<string, unknown>) {
+    super(message);
+  }
+}
 
 async function api<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
@@ -211,8 +226,9 @@ async function api<T>(url: string, init?: RequestInit): Promise<T> {
   } catch {
     throw new ApiError(`Engine returned an unreadable response (${res.status})`);
   }
-  const obj = data as { ok?: boolean; error?: string };
-  if (!res.ok || obj?.ok === false) throw new ApiError(obj?.error || `Request failed (${res.status})`);
+  const obj = data as { ok?: boolean; error?: string; code?: string };
+  if (!res.ok || obj?.ok === false)
+    throw new ApiError(obj?.error || `Request failed (${res.status})`, obj?.code, obj as Record<string, unknown>);
   return data as T;
 }
 
@@ -338,6 +354,7 @@ export const useStudioStore = create<StudioStore>((set, get) => {
   const markAgentIdleLater = () => {
     if (idleTimer) clearTimeout(idleTimer);
     idleTimer = setTimeout(() => {
+      if (get().engineStatus?.lock) return markAgentIdleLater();
       set((s) => ({ agent: { ...s.agent, status: 'idle', edits: 0 } }));
     }, 6000);
   };
@@ -355,8 +372,13 @@ export const useStudioStore = create<StudioStore>((set, get) => {
    */
   async function mutate<T extends { session?: SessionState }>(
     run: () => Promise<T>,
-    opts: { extra?: (res: T) => Partial<StudioStore>; history?: boolean; error?: string } = {}
+    opts: { extra?: (res: T) => Partial<StudioStore>; history?: boolean; error?: string; transport?: boolean } = {}
   ): Promise<T | null> {
+    const lock = get().engineStatus?.lock;
+    if (lock && !opts.transport) {
+      lockedToast(lock.title);
+      return null;
+    }
     localPending++;
     try {
       const res = await run();
@@ -367,7 +389,17 @@ export const useStudioStore = create<StudioStore>((set, get) => {
       if (opts.history !== false) scheduleHistoryRefresh(60);
       return res;
     } catch (err) {
-      get().toast(opts.error ?? 'Edit failed', 'error', { detail: (err as Error).message });
+      const e = err as ApiError;
+      if (e.code === 'transaction_locked' || e.code === 'transaction_active') {
+        void get().refreshStatus();
+        const st = (e.body?.status as EngineStatus | undefined) ?? get().engineStatus;
+        lockedToast(st?.lock?.title);
+      } else if (e.code === 'revision_conflict') {
+        void get().refreshSession().catch(() => {});
+        get().toast('The session changed underneath that edit', 'info', { detail: 'It has been refreshed. Try again.' });
+      } else {
+        get().toast(opts.error ?? 'Edit failed', 'error', { detail: e.message });
+      }
       return null;
     } finally {
       // Let the SSE echo of this mutation arrive before treating revisions as external
@@ -375,6 +407,25 @@ export const useStudioStore = create<StudioStore>((set, get) => {
         localPending = Math.max(0, localPending - 1);
       }, 250);
     }
+  }
+
+  function recoveryNotice(res: { backupPath?: string }, text: string) {
+    if (res.backupPath) {
+      get().toast(text, 'success', {
+        detail: `Your previous unsaved session was kept as a recovery copy: ${res.backupPath.split('/').slice(-2).join('/')}`,
+      });
+    } else {
+      get().toast(text, 'success');
+    }
+  }
+
+  let lastLockToast = 0;
+  function lockedToast(title?: string) {
+    if (Date.now() - lastLockToast < 2500) return;
+    lastLockToast = Date.now();
+    get().toast('Agent is editing', 'agent', {
+      detail: `${title ? `“${title}” is in progress. ` : ''}Editing resumes when it finishes; you can still play, loop and mark spots.`,
+    });
   }
 
   const resetPlaybackForNewSession = () => {
@@ -460,6 +511,7 @@ export const useStudioStore = create<StudioStore>((set, get) => {
         if (!mine) noteExternalActivity();
       }
       scheduleHistoryRefresh();
+      void get().refreshStatus();
     });
   };
 
@@ -478,6 +530,7 @@ export const useStudioStore = create<StudioStore>((set, get) => {
     auditionMode: 'live',
     reviewTxId: null,
     agent: { status: 'idle', edits: 0, lastActivity: null, seen: false },
+    engineStatus: null,
 
     selectedTrackId: null,
     selectedClipId: null,
@@ -521,6 +574,8 @@ export const useStudioStore = create<StudioStore>((set, get) => {
         connectEvents();
         void get().fetchCues();
         setInterval(() => void get().fetchCues(), 2500);
+        void get().refreshStatus();
+        setInterval(() => void get().refreshStatus(), 1500);
       } catch (err) {
         set({ loading: false, connection: 'offline' });
         get().toast('Cannot reach the Tracktion engine', 'error', { detail: (err as Error).message });
@@ -582,6 +637,23 @@ export const useStudioStore = create<StudioStore>((set, get) => {
     setRailTab: (tab) => set({ railTab: tab }),
     setMark: (mark) => set({ mark }),
     setRecording: (v) => set({ recording: v }),
+    refreshStatus: async () => {
+      try {
+        const res = await fetch('/api/engine/session/status');
+        if (!res.ok) return; // older engine without status support
+        const data = (await res.json()) as { status?: EngineStatus };
+        if (!data.status) return;
+        const prev = get().engineStatus;
+        set({ engineStatus: data.status });
+        if (data.status.lock && data.status.lock.actor === 'agent') {
+          set((s) => ({ agent: { ...s.agent, status: 'editing', seen: true, lastActivity: s.agent.lastActivity ?? Date.now() } }));
+        } else if (prev?.lock && !data.status.lock) {
+          scheduleHistoryRefresh(50);
+        }
+      } catch {
+        // offline
+      }
+    },
     fetchCues: async () => {
       try {
         const res = await api<{ cues: Cue[] }>('/api/cues?all=1');
@@ -800,7 +872,7 @@ export const useStudioStore = create<StudioStore>((set, get) => {
             method: 'PATCH',
             ...json({ loopEnabled: enabled, loopStartBeat: s0, loopEndBeat: e0 }),
           }),
-        { history: false }
+        { history: false, transport: true }
       );
     },
     toggleLoop: async () => {
@@ -819,29 +891,29 @@ export const useStudioStore = create<StudioStore>((set, get) => {
     loadTemplate: async (template) => {
       resetPlaybackForNewSession();
       const res = await mutate(() =>
-        api<{ session: SessionState }>('/api/engine/session/template', { method: 'POST', ...json({ template, force: true }) })
+        api<{ session: SessionState; backupPath?: string }>('/api/engine/session/template', { method: 'POST', ...json({ template, force: true }) })
       );
       if (res?.session) {
         set(defaultSelection(res.session, null, null));
-        get().toast(`Opened “${res.session.name}”`, 'success');
+        recoveryNotice(res, `Opened “${res.session.name}”`);
       }
     },
     loadSavedSession: async (filePath) => {
       resetPlaybackForNewSession();
       const res = await mutate(() =>
-        api<{ session: SessionState }>('/api/engine/session/load', { method: 'POST', ...json({ filePath, force: true }) })
+        api<{ session: SessionState; backupPath?: string }>('/api/engine/session/load', { method: 'POST', ...json({ filePath, force: true }) })
       );
       if (res?.session) {
         set(defaultSelection(res.session, null, null));
-        get().toast(`Opened “${res.session.name}”`, 'success');
+        recoveryNotice(res, `Opened “${res.session.name}”`);
       }
     },
     newSession: async (name, tempo, keyRoot, keyScale) => {
       resetPlaybackForNewSession();
       const res = await mutate(() =>
-        api<{ session: SessionState }>('/api/engine/session/new', { method: 'POST', ...json({ name, tempo, keyRoot, keyScale, force: true }) })
+        api<{ session: SessionState; backupPath?: string }>('/api/engine/session/new', { method: 'POST', ...json({ name, tempo, keyRoot, keyScale, force: true }) })
       );
-      if (res?.session) get().toast(`Created “${name}”`, 'success');
+      if (res?.session) recoveryNotice(res, `Created “${name}”`);
     },
     saveSession: async () => {
       const res = await mutate(

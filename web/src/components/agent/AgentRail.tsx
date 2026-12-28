@@ -152,6 +152,7 @@ function PresenceHeader() {
   const connection = useStudioStore((s) => s.connection);
   const now = useNow(1000);
   const editing = agent.status === 'editing';
+  const lock = useStudioStore((s) => s.engineStatus?.lock ?? null);
   const ago = agent.lastActivity ? Math.max(0, Math.round((now - agent.lastActivity) / 1000)) : null;
 
   let title = 'Agent idle';
@@ -159,6 +160,9 @@ function PresenceHeader() {
   if (connection !== 'online') {
     title = 'Engine offline';
     detail = 'Reconnecting to the Tracktion engine…';
+  } else if (lock) {
+    title = 'Agent is editing';
+    detail = `“${lock.title}” in progress. Editing is paused until it commits; you can still play, loop and mark spots.`;
   } else if (editing) {
     title = 'Agent is editing';
     detail = `${agent.edits} change${agent.edits === 1 ? '' : 's'} streaming in${ago !== null ? ` · ${ago}s ago` : ''}. A review card appears when it commits.`;

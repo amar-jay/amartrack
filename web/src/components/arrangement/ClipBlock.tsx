@@ -51,6 +51,7 @@ export const ClipBlock = memo(function ClipBlock({ clip, track, ppb, height, bpb
     if (e.button !== 0) return;
     e.stopPropagation();
     selectClip(clip.id);
+    if (useStudioStore.getState().engineStatus?.lock) return; // agent holds the session: select only
     const rect = e.currentTarget.getBoundingClientRect();
     const nearRight = rect.right - e.clientX < 7 && rect.width > 14;
     e.currentTarget.setPointerCapture(e.pointerId);

@@ -7,6 +7,7 @@ import { Arrangement } from './components/arrangement/Arrangement';
 import { AgentRail } from './components/agent/AgentRail';
 import { ReviewBar } from './components/agent/ReviewBar';
 import { MarkComposer } from './components/agent/Cues';
+import { LockBanner } from './components/agent/LockBanner';
 import { PromptDialogHost, SettingsModal, Toasts } from './components/Shell';
 import { ContextMenu } from './components/kit/Overlay';
 
@@ -105,6 +106,7 @@ export default function App() {
       <div className="flex min-h-0 flex-1">
         <main className="relative flex min-w-0 flex-1 flex-col">
           <Arrangement />
+          <LockBanner />
           <MarkComposer />
           <ReviewBar />
         </main>

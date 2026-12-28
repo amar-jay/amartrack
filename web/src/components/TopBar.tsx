@@ -57,6 +57,7 @@ function SessionMenu() {
   const upload = useStudioStore((s) => s.uploadAudioFile);
   const setNewOpen = useStudioStore((s) => s.setNewSessionOpen);
   const [open, setOpen] = useState(false);
+  const engineStatus = useStudioStore((s) => s.engineStatus);
   const [confirm, setConfirm] = useState<{ label: string; run: () => void } | null>(null);
   const anchor = useRef<HTMLButtonElement>(null);
   const file = useRef<HTMLInputElement>(null);
@@ -87,7 +88,12 @@ function SessionMenu() {
             rev {session.revision}
           </span>
         )}
-        {session && !session.filePath && <span className="shrink-0 text-[11px] text-muted-foreground">unsaved</span>}
+        {session && (engineStatus ? engineStatus.dirty : !session.filePath) && (
+          <span className="flex shrink-0 items-center gap-1 text-[11px] text-muted-foreground" title="Unsaved changes (autosaved by the engine)">
+            <span className="h-1.5 w-1.5 rounded-full bg-warn" />
+            unsaved
+          </span>
+        )}
         <ChevronDown size={14} className="shrink-0 text-muted-foreground" />
       </button>
       <input
@@ -149,6 +155,7 @@ function SessionMenu() {
           <p>
             {confirm?.label} replaces the session in the engine and clears its review and undo history. Your agent will
             see the new session too.
+            {engineStatus?.dirty && ' If you open without saving, the engine keeps your unsaved work as a recovery copy.'}
           </p>
           <div className="flex justify-end gap-2">
             <Button variant="ghost" onClick={() => setConfirm(null)}>
