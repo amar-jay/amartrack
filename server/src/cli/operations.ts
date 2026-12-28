@@ -42,8 +42,12 @@ const matchesType: Record<string, (value: unknown) => boolean> = {
   strings: value => Array.isArray(value) && value.every(item => typeof item === 'string' && item.length > 0),
 };
 
-export function listOperations() {
-  return Object.entries(operations).map(([name, arguments_]) => ({ name, arguments: arguments_ }));
+export function listOperations(schemas?: Record<string, unknown>) {
+  return Object.entries(operations).map(([name, arguments_]) => ({
+    name,
+    arguments: arguments_,
+    ...(schemas?.[name] ? { fields: schemas[name] } : {}),
+  }));
 }
 
 export function callOperation(studio: Amartrack, name: string, args: unknown, { force = false } = {}) {

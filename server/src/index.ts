@@ -144,6 +144,8 @@ interface Cue {
   createdAt: string;
   updatedAt: string;
   agentNote?: string;
+  /** Transaction(s) the agent made for this cue; shown with the review card. */
+  transactionIds?: string[];
 }
 const CUES_FILE = path.join(WORKSPACE_DIR, 'cues.json');
 let cues: Cue[] = [];
@@ -152,12 +154,58 @@ try {
 } catch {
   cues = [];
 }
-const saveCues = () => fs.writeFileSync(CUES_FILE, JSON.stringify(cues, null, 2));
+const saveCues = () => {
+  const temporary = `${CUES_FILE}.tmp`;
+  fs.writeFileSync(temporary, JSON.stringify(cues, null, 2));
+  fs.renameSync(temporary, CUES_FILE);
+};
+// Long-poll waiters for GET /api/cues/next.
+const cueWaiters = new Set<() => void>();
+const wakeCueWaiters = () => {
+  for (const wake of [...cueWaiters]) wake();
+};
 const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
 
 app.get('/api/cues', (req, res) => {
   const all = req.query.all === '1' || req.query.all === 'true';
   res.json({ ok: true, cues: all ? cues : cues.filter((c) => c.status !== 'done') });
+});
+// Oldest open cue (not yet acknowledged). With ?wait=SECONDS (max 300), waits for one.
+app.get('/api/cues/next', (req, res) => {
+  const pick = () => cues.find((c) => c.status === 'open');
+  const found = pick();
+  const wait = Math.min(300, Math.max(0, Number(req.query.wait) || 0));
+  if (found || !wait) {
+    res.json({ ok: true, cue: found ?? null });
+    return;
+  }
+  let finished = false;
+  const finish = (cue: Cue | null) => {
+    if (finished) return;
+    finished = true;
+    clearTimeout(timer);
+    cueWaiters.delete(wake);
+    res.json({ ok: true, cue });
+  };
+  const wake = () => {
+    const cue = pick();
+    if (cue) finish(cue);
+  };
+  const timer = setTimeout(() => finish(null), wait * 1000);
+  cueWaiters.add(wake);
+  req.on('close', () => {
+    finished = true;
+    clearTimeout(timer);
+    cueWaiters.delete(wake);
+  });
+});
+app.get('/api/cues/:id', (req, res) => {
+  const cue = cues.find((c) => c.id === req.params.id);
+  if (!cue) {
+    res.status(404).json({ ok: false, error: `Cue not found: ${req.params.id}` });
+    return;
+  }
+  res.json({ ok: true, cue });
 });
 app.post('/api/cues', (req, res) => {
   const b = req.body || {};
@@ -181,6 +229,7 @@ app.post('/api/cues', (req, res) => {
   };
   cues.push(cue);
   saveCues();
+  wakeCueWaiters();
   res.json({ ok: true, cue });
 });
 app.patch('/api/cues/:id', (req, res) => {
@@ -193,8 +242,12 @@ app.patch('/api/cues/:id', (req, res) => {
   if (['open', 'seen', 'done'].includes(b.status)) cue.status = b.status;
   if (typeof b.text === 'string' && b.text.trim()) cue.text = b.text.trim();
   if (typeof b.agentNote === 'string') cue.agentNote = b.agentNote;
+  if (typeof b.transactionId === 'string' && b.transactionId) {
+    cue.transactionIds = [...new Set([...(cue.transactionIds ?? []), b.transactionId])];
+  }
   cue.updatedAt = new Date().toISOString();
   saveCues();
+  if (cue.status === 'open') wakeCueWaiters();
   res.json({ ok: true, cue });
 });
 app.delete('/api/cues/:id', (req, res) => {

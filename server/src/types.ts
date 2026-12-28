@@ -44,6 +44,11 @@ export interface Clip {
   fadeOutBeats?: number;
   pitchSemitones?: number;
   speedRatio?: number;
+  reversed?: boolean;
+  reversedFrom?: string;
+  sourceDurationSeconds?: number;
+  sourceEndSeconds?: number;
+  /** Peaks of the region the clip plays (offsetSeconds to sourceEndSeconds). */
   peaks?: number[];
 }
 

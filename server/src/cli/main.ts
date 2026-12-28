@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { Amartrack } from './sdk.js';
 import { callOperation, listOperations } from './operations.js';
+import { CueClient, cueBrief } from './cues.js';
 
 const help = `Amartrack CLI
 
@@ -19,13 +20,19 @@ Commands
                                        Read clips and their complete note lists
   notes [--track ID] [--clip ID] [beat range]
                                        Read notes with sequence and timeline coordinates
-  operations                           List callable mutations and argument signatures
-  call OP [JSON_ARRAY|-] [--expect-revision N] [--force]
-                                       Call a named mutation, optionally reading JSON from stdin
+  operations [--schema]                List callable mutations; --schema adds each object's fields from the engine
+  call OP [JSON_ARRAY|-] [--expect-revision N] [--dry-run] [--force]
+                                       Call a named mutation, optionally reading JSON from stdin.
+                                       --dry-run validates and simulates without changing the session
   run FILE.mjs [-- SCRIPT_ARGS...]      Run a JavaScript module with the scripting SDK
   cues [--all]                         List the musician's open cues (marks, notes, samples)
+  cue CUE_ID [--listen DIR]            One cue with its context: bars, seconds, track, clips, sample clip.
+                                       --listen also renders the passage (mix and cue tracks) with stats
+  cue-next [--wait SECONDS] [--ack] [--listen DIR]
+                                       The oldest open cue with context; --wait blocks until one arrives
   cue-ack CUE_ID                       Mark a cue as seen (shown to the musician)
-  cue-done CUE_ID [NOTE]               Resolve a cue with an optional note for the musician
+  cue-done CUE_ID [NOTE] [--transaction ID]
+                                       Resolve a cue, with a note and the transaction that answers it
   history                              List pending and reviewed transactions
   accept TRANSACTION_ID                Accept a transaction
   revert TRANSACTION_ID                Revert the current transaction revision
@@ -70,15 +77,6 @@ async function readJsonArgument(value: string | undefined): Promise<unknown> {
   }
 }
 
-async function cueRequest(base: string, route: string, patch?: Record<string, unknown>) {
-  const res = await fetch(`${base}${route}`, patch
-    ? { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(patch) }
-    : undefined);
-  const data = await res.json().catch(() => null) as { ok?: boolean; error?: string } | null;
-  if (!res.ok || !data || data.ok === false) throw new Error(data?.error || `Cue request failed (${res.status})`);
-  return data;
-}
-
 async function runScript(studio: Amartrack, filePath: string, args: string[]) {
   if (!filePath.endsWith('.mjs')) throw new Error('A .mjs script is required');
   const previousConsole = globalThis.console;
@@ -111,6 +109,11 @@ async function execute(argv: string[]) {
       version: { type: 'string' },
       window: { type: 'string' },
       force: { type: 'boolean' },
+      'dry-run': { type: 'boolean' },
+      schema: { type: 'boolean' },
+      ack: { type: 'boolean' },
+      wait: { type: 'string' },
+      listen: { type: 'string' },
       'expect-revision': { type: 'string' },
       help: { type: 'boolean', short: 'h' },
     },
@@ -119,20 +122,22 @@ async function execute(argv: string[]) {
     process.stdout.write(help);
     return;
   }
-  const studio = new Amartrack(values['engine-url']);
-  const serverUrl = (values['server-url'] || process.env.AMARTRACK_SERVER_URL || 'http://127.0.0.1:48090').replace(/\/$/, '');
+  const studio = new Amartrack(values['engine-url'], values['server-url']);
+  const cues = studio.cues;
   const range = { startBeat: beat(values.start), endBeat: beat(values.end) };
   const selection = { ...range, trackId: values.track, clipId: values.clip };
   function check(min: number, max = min, options: string[] = []) {
     if (args.length < min || args.length > max || args.some(arg => !arg.trim())) {
       throw new Error(`Invalid arguments for ${command}. Use --help for usage.`);
     }
-    for (const key of ['start', 'end', 'track', 'clip', 'transaction', 'version', 'window', 'expect-revision'] as const) {
+    for (const key of ['start', 'end', 'track', 'clip', 'transaction', 'version', 'window', 'expect-revision', 'wait', 'listen'] as const) {
       if (values[key] !== undefined && !options.includes(key)) throw new Error(`--${key} is unavailable for ${command}`);
       if (values[key] !== undefined && !values[key].trim()) throw new Error(`--${key} requires a value`);
     }
     if (scriptArgs.length && command !== 'run') throw new Error('Arguments after -- are only available to run');
-    if (values.force && !options.includes('force')) throw new Error(`--force is unavailable for ${command}`);
+    for (const flag of ['force', 'dry-run', 'schema', 'ack', 'all'] as const) {
+      if (values[flag] && !options.includes(flag)) throw new Error(`--${flag} is unavailable for ${command}`);
+    }
   }
   const trackList = values.track?.split(',').map(id => id.trim()).filter(Boolean);
   const windowSeconds = values.window === undefined ? undefined : Number(values.window);
@@ -152,12 +157,45 @@ async function execute(argv: string[]) {
     case 'tracks': check(0, 0, ['start', 'end', 'track']); result = await studio.inspectTracks({ ...range, trackId: values.track }); break;
     case 'clips': check(0, 0, ['start', 'end', 'track', 'clip']); result = await studio.inspectClips(selection); break;
     case 'notes': check(0, 0, ['start', 'end', 'track', 'clip']); result = await studio.inspectNotes(selection); break;
-    case 'operations': check(0); result = { operations: listOperations() }; break;
-    case 'call': check(1, 2, ['expect-revision', 'force']); result = await callOperation(studio, args[0], await readJsonArgument(args[1]), { force: values.force }); break;
+    case 'operations': {
+      check(0, 0, ['schema']);
+      if (values.schema) {
+        const { schemas } = await studio.schemas();
+        result = { operations: listOperations(schemas), note: schemas.note, meta: schemas.meta };
+      } else {
+        result = { operations: listOperations() };
+      }
+      break;
+    }
+    case 'call':
+      check(1, 2, ['expect-revision', 'force', 'dry-run']);
+      studio.dryRun = !!values['dry-run'];
+      result = await callOperation(studio, args[0], await readJsonArgument(args[1]), { force: values.force });
+      break;
     case 'run': check(1); result = await runScript(studio, args[0], scriptArgs); break;
-    case 'cues': check(0); result = await cueRequest(serverUrl, `/api/cues${values.all ? '?all=1' : ''}`); break;
-    case 'cue-ack': check(1); result = await cueRequest(serverUrl, `/api/cues/${encodeURIComponent(args[0])}`, { status: 'seen' }); break;
-    case 'cue-done': check(1, 2); result = await cueRequest(serverUrl, `/api/cues/${encodeURIComponent(args[0])}`, { status: 'done', ...(args[1] ? { agentNote: args[1] } : {}) }); break;
+    case 'cues': check(0, 0, ['all']); result = await cues.list(values.all); break;
+    case 'cue': {
+      check(1, 1, ['listen']);
+      const { cue } = await cues.get(args[0]);
+      result = { ok: true, ...await cueBrief(studio, cue, values.listen) };
+      break;
+    }
+    case 'cue-next': {
+      check(0, 0, ['wait', 'ack', 'listen']);
+      const wait = values.wait === undefined ? 0 : Number(values.wait);
+      if (!(wait >= 0 && wait <= 300)) throw new Error('--wait must be between 0 and 300 seconds');
+      let { cue } = await cues.next(wait);
+      if (cue && values.ack) cue = (await cues.update(cue.id, { status: 'seen' })).cue;
+      result = cue ? { ok: true, ...await cueBrief(studio, cue, values.listen) } : { ok: true, cue: null };
+      break;
+    }
+    case 'cue-ack': check(1); result = await cues.update(args[0], { status: 'seen' }); break;
+    case 'cue-done':
+      check(1, 2, ['transaction']);
+      result = await cues.update(args[0], {
+        status: 'done', ...(args[1] ? { agentNote: args[1] } : {}), ...(values.transaction ? { transactionId: values.transaction } : {}),
+      });
+      break;
     case 'history': check(0); result = await studio.getHistory(); break;
     case 'accept': check(1); result = await studio.acceptTransaction(args[0]); break;
     case 'revert': check(1); result = await studio.revertTransaction(args[0]); break;

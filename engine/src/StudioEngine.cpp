@@ -51,6 +51,7 @@ const juce::Identifier kAmarType("amarType");
 const juce::Identifier kAmarColor("amarColor");
 const juce::Identifier kAmarPreset("amarPreset");
 const juce::Identifier kAmarArmed("amarArmed");
+const juce::Identifier kAmarReversedFrom("amarReversedFrom");
 
 std::string defaultTrackColor(int index) {
     static const char* palette[] = {
@@ -337,7 +338,15 @@ json StudioEngine::serializeClip(te::Clip& clip, const std::string& trackId) con
         j["fadeOutBeats"] = std::round(waveClip->getFadeOut().inSeconds() * beatsPerSec * 1000.0) / 1000.0;
         j["pitchSemitones"] = waveClip->getPitchChange();
         j["speedRatio"] = waveClip->getSpeedRatio();
-        j["peaks"] = extractWaveformPeaks(srcFile, 160);
+        j["reversed"] = clip.state.hasProperty(kAmarReversedFrom);
+        if (j["reversed"].get<bool>()) j["reversedFrom"] = clip.state.getProperty(kAmarReversedFrom).toString().toStdString();
+        // Peaks cover the region the clip actually plays, not the whole source file.
+        double regionStart = pos.getOffset().inSeconds();
+        double regionLength = pos.getLength().inSeconds() * waveClip->getSpeedRatio();
+        double sourceDuration = te::AudioFile(*engine_, srcFile).getLength();
+        j["sourceDurationSeconds"] = std::round(sourceDuration * 1000.0) / 1000.0;
+        j["sourceEndSeconds"] = std::round((regionStart + regionLength) * 1000.0) / 1000.0;
+        j["peaks"] = cachedPeaks(srcFile, regionStart, regionLength, 160);
     } else {
         j["type"] = "midi";
         j["notes"] = json::array();
@@ -671,6 +680,36 @@ json StudioEngine::guardReplace(bool force, std::string& backupPath) {
     }
     backupPath = target.getFullPathName().toStdString();
     return nullptr;
+}
+
+json StudioEngine::dryRun(const std::function<json()>& mutation) {
+    // Simulate on the live edit, then restore everything: edit, meta, revisions,
+    // undo/redo, review history, and caches. No events or autosave are emitted.
+    auto xml = exportEditXml();
+    auto meta = meta_.toJson();
+    auto revision = revision_, audioRevision = audioRevision_, saved = savedRevision_;
+    auto undo = undoStack_, redo = redoStack_;
+    auto diff = diffEngine_;
+    auto callback = std::move(onChange_);
+    onChange_ = nullptr;
+    bool previousRestoring = restoring_;
+    restoring_ = true;
+    json result;
+    try {
+        result = mutation();
+    } catch (...) {
+        result = {{"ok", false}, {"error", "Mutation threw during dry run"}};
+    }
+    restoreFromSnapshot(xml, meta);
+    revision_ = revision; audioRevision_ = audioRevision; savedRevision_ = saved;
+    undoStack_ = std::move(undo); redoStack_ = std::move(redo);
+    diffEngine_ = std::move(diff);
+    onChange_ = std::move(callback);
+    restoring_ = previousRestoring;
+    result.erase("session");
+    result.erase("history");
+    result["dryRun"] = true;
+    return result;
 }
 
 json StudioEngine::checkWrite(const json& guard) const {
@@ -1495,7 +1534,7 @@ json StudioEngine::addMidiClip(const std::string& trackId, const std::string& na
 
 json StudioEngine::addAudioClip(const std::string& trackId, const std::string& name,
                                 const std::string& sourceFilePath, double startBeat,
-                                double lengthBeats, const std::string& actor) {
+                                double lengthBeats, const std::string& actor, const json& region) {
     auto* track = findTrackById(trackId);
     if (!track) return {{"ok", false}, {"error", "Track not found: " + trackId}};
 
@@ -1531,6 +1570,23 @@ json StudioEngine::addAudioClip(const std::string& trackId, const std::string& n
     ensureClipId(*clip);
     clip->state.setProperty(kAmarColor, track->state.getProperty(kAmarColor, "#10b981"), nullptr);
 
+    // Region fields apply atomically: no intermediate wrong region is ever committed.
+    if (region.is_object() && !region.empty()) {
+        json regionPatch = region;
+        if (lengthBeats > 0.0) regionPatch["lengthBeats"] = lengthBeats;
+        else if (!regionPatch.contains("sourceEndSeconds")) {
+            double start = regionPatch.value("sourceStartSeconds", regionPatch.value("offsetSeconds", 0.0));
+            regionPatch["sourceEndSeconds"] = srcDurationSec;
+            if (start >= srcDurationSec) regionPatch.erase("sourceEndSeconds");
+        }
+        auto error = applyClipPatch(*clip, regionPatch);
+        if (!error.empty()) {
+            clip = nullptr;  // release the ref-counted clip before its edit is replaced
+            restoreFromSnapshot(beforeXml, beforeMeta);
+            return {{"ok", false}, {"code", "invalid_argument"}, {"error", error}};
+        }
+    }
+
     if (actor != "system") {
         finalizeMutation(actor, "Add audio clip \"" + clip->getName().toStdString() + "\"",
                          beforeState, beforeXml, beforeMeta, true);
@@ -1555,23 +1611,80 @@ json StudioEngine::generateAudioClip(const std::string& trackId, const std::stri
                         startBeat, bars * 4.0, actor);
 }
 
-json StudioEngine::updateClip(const std::string& clipId, const json& patch,
-                              const std::string& actor) {
-    te::AudioTrack* track = nullptr;
-    auto* clip = findClipById(clipId, &track);
-    if (!clip || !track) return {{"ok", false}, {"error", "Clip not found: " + clipId}};
-
-    auto beforeState = getSessionState();
-    auto beforeXml = exportEditXml();
-    auto beforeMeta = meta_.toJson();
-
+std::string StudioEngine::applyClipPatch(te::Clip& clipRef, const json& patch) {
+    auto* clip = &clipRef;
     if (patch.contains("name") && patch["name"].is_string()) {
         clip->setName(juce::String(patch["name"].get<std::string>()));
     }
     if (patch.contains("muted") && patch["muted"].is_boolean()) {
         clip->setMuted(patch["muted"].get<bool>());
     }
-    if (patch.contains("startBeat") || patch.contains("lengthBeats")) {
+    auto* waveClip = dynamic_cast<te::WaveAudioClip*>(clip);
+    double secPerBeat = 60.0 / std::max(40.0, edit_->tempoSequence.getTempo(0)->getBpm());
+
+    // Reverse first: it swaps the source and remaps the offset, so later fields apply to the new source.
+    if (waveClip && patch.contains("reverse") && patch["reverse"].is_boolean()) {
+        bool want = patch["reverse"].get<bool>();
+        bool is = clip->state.hasProperty(kAmarReversedFrom);
+        if (want != is) {
+            auto current = waveClip->getOriginalFile();
+            double duration = te::AudioFile(*engine_, current).getLength();
+            double regionLen = (clip->getPosition().getLength().inSeconds()) * waveClip->getSpeedRatio();
+            double offset = clip->getPosition().getOffset().inSeconds();
+            juce::File target;
+            if (want) {
+                std::string error;
+                target = reversedAsset(current, error);
+                if (!error.empty()) return error;
+                clip->state.setProperty(kAmarReversedFrom, current.getFullPathName(), nullptr);
+            } else {
+                target = juce::File(clip->state.getProperty(kAmarReversedFrom).toString());
+                if (!target.existsAsFile()) return "Original source of reversed clip is missing: " + target.getFullPathName().toStdString();
+                clip->state.removeProperty(kAmarReversedFrom, nullptr);
+            }
+            clip->getSourceFileReference().setToDirectFileReference(target, false);
+            waveClip->setOffset(te::TimeDuration::fromSeconds(std::max(0.0, duration - offset - regionLen)));
+            // Fades keep their musical meaning at the clip edges, so they swap ends.
+            auto fi = waveClip->getFadeIn(), fo = waveClip->getFadeOut();
+            waveClip->setFadeIn(fo);
+            waveClip->setFadeOut(fi);
+        }
+    }
+
+    double sourceDuration = waveClip ? te::AudioFile(*engine_, waveClip->getOriginalFile()).getLength() : 0.0;
+    double newOffset = -1.0;
+    if (waveClip) {
+        if (patch.contains("offsetSeconds")) newOffset = patch["offsetSeconds"].get<double>();
+        if (patch.contains("sourceStartSeconds")) newOffset = patch["sourceStartSeconds"].get<double>();
+        if (newOffset >= 0.0 && sourceDuration > 0.0 && newOffset >= sourceDuration) {
+            return "offsetSeconds " + juce::String(newOffset).toStdString() + " is beyond the source length ("
+                 + juce::String(sourceDuration, 3).toStdString() + " s)";
+        }
+        if (newOffset < 0.0 && (patch.contains("offsetSeconds") || patch.contains("sourceStartSeconds"))) {
+            return "offsetSeconds must be nonnegative";
+        }
+        if (patch.contains("speedRatio") && patch["speedRatio"].is_number()) {
+            waveClip->setSpeedRatio(clampVal(patch["speedRatio"].get<double>(), 0.25, 4.0));
+        }
+    }
+
+    bool positionChange = patch.contains("startBeat") || patch.contains("lengthBeats");
+    if (waveClip && patch.contains("sourceEndSeconds") && !patch.contains("lengthBeats")) {
+        double start = newOffset >= 0.0 ? newOffset : clip->getPosition().getOffset().inSeconds();
+        double end = patch["sourceEndSeconds"].get<double>();
+        if (!(end > start)) return "sourceEndSeconds must be after the source start";
+        if (sourceDuration > 0.0 && end > sourceDuration + 1e-6) {
+            return "sourceEndSeconds is beyond the source length (" + juce::String(sourceDuration, 3).toStdString() + " s)";
+        }
+        auto clipStart = clip->getPosition().getStart();
+        if (patch.contains("startBeat")) {
+            clipStart = edit_->tempoSequence.toTime(te::BeatPosition::fromBeats(std::max(0.0, patch["startBeat"].get<double>())));
+            clip->setStart(clipStart, false, true);
+        }
+        clip->setEnd(clipStart + te::TimeDuration::fromSeconds((end - start) / waveClip->getSpeedRatio()), true);
+        positionChange = false;
+    }
+    if (positionChange) {
         auto pos = clip->getPosition();
         double curStart = edit_->tempoSequence.toBeats(pos.getStart()).inBeats();
         double curLen = edit_->tempoSequence.toBeats(pos.getEnd()).inBeats() - curStart;
@@ -1584,30 +1697,71 @@ json StudioEngine::updateClip(const std::string& clipId, const json& patch,
         clip->setEnd(tEnd, true);
     }
 
-    if (auto* waveClip = dynamic_cast<te::WaveAudioClip*>(clip)) {
-        double bpm = edit_->tempoSequence.getTempo(0)->getBpm();
-        double secPerBeat = 60.0 / std::max(40.0, bpm);
-
+    if (waveClip) {
+        if (newOffset >= 0.0) waveClip->setOffset(te::TimeDuration::fromSeconds(newOffset));
         if (patch.contains("gainDb") && patch["gainDb"].is_number()) {
             waveClip->setGainDB(static_cast<float>(clampVal(patch["gainDb"].get<double>(), -48.0, 12.0)));
         }
         if (patch.contains("fadeInBeats") && patch["fadeInBeats"].is_number()) {
-            double fSec = std::max(0.0, patch["fadeInBeats"].get<double>() * secPerBeat);
-            waveClip->setFadeIn(te::TimeDuration::fromSeconds(fSec));
+            waveClip->setFadeIn(te::TimeDuration::fromSeconds(std::max(0.0, patch["fadeInBeats"].get<double>() * secPerBeat)));
         }
         if (patch.contains("fadeOutBeats") && patch["fadeOutBeats"].is_number()) {
-            double fSec = std::max(0.0, patch["fadeOutBeats"].get<double>() * secPerBeat);
-            waveClip->setFadeOut(te::TimeDuration::fromSeconds(fSec));
-        }
-        if (patch.contains("offsetSeconds") && patch["offsetSeconds"].is_number()) {
-            waveClip->setOffset(te::TimeDuration::fromSeconds(std::max(0.0, patch["offsetSeconds"].get<double>())));
+            waveClip->setFadeOut(te::TimeDuration::fromSeconds(std::max(0.0, patch["fadeOutBeats"].get<double>() * secPerBeat)));
         }
         if (patch.contains("pitchSemitones") && patch["pitchSemitones"].is_number()) {
             waveClip->setPitchChange(static_cast<float>(clampVal(patch["pitchSemitones"].get<double>(), -24.0, 24.0)));
         }
-        if (patch.contains("speedRatio") && patch["speedRatio"].is_number()) {
-            waveClip->setSpeedRatio(clampVal(patch["speedRatio"].get<double>(), 0.25, 4.0));
+    }
+    return "";
+}
+
+juce::File StudioEngine::reversedAsset(const juce::File& source, std::string& error) {
+    // Fresh asset beside the other imported audio; the source file is never modified.
+    auto target = audioDir_.getChildFile("reversed").getChildFile(
+        source.getFileNameWithoutExtension() + "-" + juce::String::toHexString(source.getFullPathName().hashCode64())
+        + "-rev.wav");
+    if (target.existsAsFile() && target.getLastModificationTime() >= source.getLastModificationTime()) return target;
+    juce::AudioFormatManager fm;
+    fm.registerBasicFormats();
+    std::unique_ptr<juce::AudioFormatReader> reader(fm.createReaderFor(source));
+    if (!reader || reader->lengthInSamples <= 0) { error = "Cannot read audio: " + source.getFullPathName().toStdString(); return {}; }
+    if (reader->lengthInSamples > 48000LL * 60 * 30) { error = "Source too long to reverse (over 30 minutes)"; return {}; }
+    juce::AudioBuffer<float> buffer(static_cast<int>(reader->numChannels), static_cast<int>(reader->lengthInSamples));
+    reader->read(&buffer, 0, buffer.getNumSamples(), 0, true, true);
+    buffer.reverse(0, buffer.getNumSamples());
+    target.getParentDirectory().createDirectory();
+    auto temporary = target.getSiblingFile(target.getFileName() + ".tmp");
+    temporary.deleteFile();
+    {
+        juce::WavAudioFormat wav;
+        auto stream = std::unique_ptr<juce::FileOutputStream>(temporary.createOutputStream());
+        std::unique_ptr<juce::AudioFormatWriter> writer;
+        if (stream && stream->openedOk()) {
+            writer.reset(wav.createWriterFor(stream.get(), reader->sampleRate, static_cast<unsigned int>(reader->numChannels),
+                                             std::max(16, static_cast<int>(reader->bitsPerSample)), {}, 0));
         }
+        if (!writer) { error = "Cannot write reversed asset"; return {}; }
+        stream.release();
+        writer->writeFromAudioSampleBuffer(buffer, 0, buffer.getNumSamples());
+    }
+    if (!temporary.moveFileTo(target)) { error = "Cannot store reversed asset"; return {}; }
+    return target;
+}
+
+json StudioEngine::updateClip(const std::string& clipId, const json& patch,
+                              const std::string& actor) {
+    te::AudioTrack* track = nullptr;
+    auto* clip = findClipById(clipId, &track);
+    if (!clip || !track) return {{"ok", false}, {"error", "Clip not found: " + clipId}};
+
+    auto beforeState = getSessionState();
+    auto beforeXml = exportEditXml();
+    auto beforeMeta = meta_.toJson();
+
+    auto error = applyClipPatch(*clip, patch);
+    if (!error.empty()) {
+        restoreFromSnapshot(beforeXml, beforeMeta);  // all-or-nothing
+        return {{"ok", false}, {"code", "invalid_argument"}, {"error", error}};
     }
 
     finalizeMutation(actor, "Edit clip \"" + clip->getName().toStdString() + "\"",
@@ -1660,31 +1814,27 @@ json StudioEngine::duplicateClip(const std::string& clipId, double targetStartBe
     auto* clip = findClipById(clipId, &track);
     if (!clip || !track) return {{"ok", false}, {"error", "Clip not found: " + clipId}};
 
-    double startBeat = edit_->tempoSequence.toBeats(clip->getPosition().getStart()).inBeats();
     double endBeat = edit_->tempoSequence.toBeats(clip->getPosition().getEnd()).inBeats();
-    double lenBeats = std::max(0.25, endBeat - startBeat);
     double destStart = (targetStartBeat >= 0.0) ? targetStartBeat : endBeat;
 
-    std::string tid = ensureTrackId(*track);
-    if (auto* mc = dynamic_cast<te::MidiClip*>(clip)) {
-        json notesCopy = json::array();
-        for (auto* n : mc->getSequence().getNotes()) {
-            notesCopy.push_back({
-                {"pitch", n->getNoteNumber()},
-                {"startBeat", n->getStartBeat().inBeats()},
-                {"lengthBeats", n->getLengthBeats().inBeats()},
-                {"velocity", n->getVelocity()}
-            });
-        }
-        return addMidiClip(tid, clip->getName().toStdString() + " (Copy)",
-                           destStart, lenBeats, notesCopy, actor);
-    } else if (auto* wc = dynamic_cast<te::WaveAudioClip*>(clip)) {
-        return addAudioClip(tid, clip->getName().toStdString() + " (Copy)",
-                            wc->getOriginalFile().getFullPathName().toStdString(),
-                            destStart, lenBeats, actor);
-    }
+    auto beforeState = getSessionState();
+    auto beforeXml = exportEditXml();
+    auto beforeMeta = meta_.toJson();
 
-    return {{"ok", false}, {"error", "Unsupported clip type"}};
+    // Copy the complete clip state (source region, offset, gain, fades, pitch, speed,
+    // mute, MIDI content offset and notes), then give it fresh Amartrack IDs.
+    auto copy = te::duplicateClip(*clip);
+    if (!copy) return {{"ok", false}, {"error", "Tracktion duplicateClip failed"}};
+    copy->state.setProperty(kAmarId, juce::String(genId("clp")), nullptr);
+    if (auto* mc = dynamic_cast<te::MidiClip*>(copy.get())) {
+        for (auto* n : mc->getSequence().getNotes()) n->state.setProperty(kAmarId, juce::String(genId("nt")), nullptr);
+    }
+    copy->setName(clip->getName() + " (Copy)");
+    copy->setStart(edit_->tempoSequence.toTime(te::BeatPosition::fromBeats(std::max(0.0, destStart))), false, true);
+
+    finalizeMutation(actor, "Duplicate clip \"" + clip->getName().toStdString() + "\"",
+                     beforeState, beforeXml, beforeMeta, true);
+    return {{"ok", true}, {"clip", serializeClip(*copy, ensureTrackId(*track))}, {"session", getSessionState()}};
 }
 
 json StudioEngine::deleteClip(const std::string& clipId, const std::string& actor) {
@@ -2300,7 +2450,18 @@ juce::File StudioEngine::exportMasterWav(const std::string& fileName) {
     return outFile;
 }
 
-std::vector<float> StudioEngine::extractWaveformPeaks(const juce::File& wavFile, int numBuckets) {
+std::vector<float> StudioEngine::cachedPeaks(const juce::File& file, double startSeconds, double lengthSeconds,
+                                             int numBuckets) const {
+    auto key = file.getFullPathName().toStdString() + "|" + std::to_string(file.getLastModificationTime().toMilliseconds())
+             + "|" + std::to_string(std::lround(startSeconds * 1000)) + "|" + std::to_string(std::lround(lengthSeconds * 1000))
+             + "|" + std::to_string(numBuckets);
+    if (auto it = peakCache_.find(key); it != peakCache_.end()) return it->second;
+    if (peakCache_.size() > 512) peakCache_.clear();
+    return peakCache_[key] = extractWaveformPeaks(file, numBuckets, startSeconds, lengthSeconds);
+}
+
+std::vector<float> StudioEngine::extractWaveformPeaks(const juce::File& wavFile, int numBuckets,
+                                                      double startSeconds, double lengthSeconds) {
     std::vector<float> peaks(static_cast<size_t>(std::max(1, numBuckets)), 0.0f);
     if (!wavFile.existsAsFile()) return peaks;
 
@@ -2309,7 +2470,13 @@ std::vector<float> StudioEngine::extractWaveformPeaks(const juce::File& wavFile,
     std::unique_ptr<juce::AudioFormatReader> reader(fm.createReaderFor(wavFile));
     if (!reader || reader->lengthInSamples <= 0) return peaks;
 
-    const int64_t totalSamples = reader->lengthInSamples;
+    const int64_t firstSample = std::clamp<int64_t>(static_cast<int64_t>(std::max(0.0, startSeconds) * reader->sampleRate),
+                                                    0, reader->lengthInSamples);
+    const int64_t available = reader->lengthInSamples - firstSample;
+    const int64_t totalSamples = lengthSeconds > 0.0
+        ? std::min<int64_t>(available, static_cast<int64_t>(lengthSeconds * reader->sampleRate))
+        : available;
+    if (totalSamples <= 0) return peaks;
     const int64_t bucketSize = std::max<int64_t>(1, totalSamples / numBuckets);
     const int chCount = std::min(2, static_cast<int>(reader->numChannels));
     juce::AudioBuffer<float> chunk(chCount, static_cast<int>(std::min<int64_t>(bucketSize, 65536)));
@@ -2319,7 +2486,7 @@ std::vector<float> StudioEngine::extractWaveformPeaks(const juce::File& wavFile,
         if (startSample >= totalSamples) break;
         int toRead = static_cast<int>(std::min<int64_t>({bucketSize, totalSamples - startSample, static_cast<int64_t>(chunk.getNumSamples())}));
         if (toRead <= 0) break;
-        reader->read(&chunk, 0, toRead, startSample, true, chCount > 1);
+        reader->read(&chunk, 0, toRead, firstSample + startSample, true, chCount > 1);
         float maxAmp = 0.0f;
         for (int c = 0; c < chCount; ++c) {
             maxAmp = std::max(maxAmp, chunk.getMagnitude(c, 0, toRead));

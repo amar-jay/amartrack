@@ -174,6 +174,58 @@ int runAmartrackEngineTests() {
         std::cout << "  PASS: Ranged/per-track render and explicit render errors" << std::endl;
     }
 
+    // 11. Region-accurate audio: atomic import, full-state duplicate, reverse, dry run.
+    {
+        auto st = studio.getSessionState();
+        std::string audioTrack, source;
+        for (const auto& t : st["tracks"]) for (const auto& c : t["clips"]) {
+            if (c["type"] == "audio") { audioTrack = t["id"]; source = c["sourceFile"]; }
+        }
+        EXPECT(!source.empty(), "Template has an audio clip to slice");
+        double srcLen = te::AudioFile(*te::Engine::getEngines()[0], juce::File(source)).getLength();
+        EXPECT(srcLen > 2.0, "Source is long enough to chop");
+
+        auto chop = studio.addAudioClip(audioTrack, "Chop", source, 32.0, -1.0, "agent",
+            {{"offsetSeconds", 0.5}, {"sourceEndSeconds", 1.5}, {"gainDb", -6.0}, {"fadeOutBeats", 0.25}, {"muted", false}});
+        EXPECT(chop["ok"].get<bool>(), "Region import succeeds");
+        auto c = chop["clip"];
+        EXPECT(std::fabs(c["offsetSeconds"].get<double>() - 0.5) < 1e-3, "Region offset applied at creation");
+        EXPECT(std::fabs(c["sourceEndSeconds"].get<double>() - 1.5) < 0.01, "Region end sets the length");
+        EXPECT(std::fabs(c["gainDb"].get<double>() + 6.0) < 0.01, "Region gain applied");
+
+        std::cout << "    ok: import" << std::endl;
+        auto before = studio.getSessionState();
+        auto bad = studio.addAudioClip(audioTrack, "Bad", source, 40.0, -1.0, "agent", {{"offsetSeconds", srcLen + 5}});
+        EXPECT(!bad["ok"].get<bool>(), "Offset beyond the source is rejected");
+        EXPECT(studio.getSessionState()["tracks"] == before["tracks"], "Rejected import leaves no clip behind");
+
+        std::cout << "    ok: reject" << std::endl;
+        auto dup = studio.duplicateClip(c["id"], 36.0, "agent");
+        EXPECT(dup["ok"].get<bool>(), "Duplicate succeeds");
+        auto d = dup["clip"];
+        EXPECT(d["id"] != c["id"], "Duplicate gets a fresh ID");
+        EXPECT(std::fabs(d["offsetSeconds"].get<double>() - 0.5) < 1e-3 && std::fabs(d["gainDb"].get<double>() + 6.0) < 0.01
+               && std::fabs(d["fadeOutBeats"].get<double>() - c["fadeOutBeats"].get<double>()) < 1e-3
+               && std::fabs(d["startBeat"].get<double>() - 36.0) < 1e-3,
+               "Duplicate preserves offset, gain, fades and moves to the target");
+        EXPECT(d["peaks"] == c["peaks"], "Duplicated region shows the same region peaks");
+
+        std::cout << "    ok: duplicate" << std::endl;
+        auto rev = studio.updateClip(d["id"], {{"reverse", true}}, "agent");
+        EXPECT(rev["ok"].get<bool>() && rev["clip"]["reversed"].get<bool>(), "Reverse succeeds");
+        EXPECT(rev["clip"]["sourceFile"] != source && juce::File(source).existsAsFile(), "Reverse uses a fresh asset");
+        auto unrev = studio.updateClip(d["id"], {{"reverse", false}}, "agent");
+        EXPECT(unrev["clip"]["sourceFile"] == source && std::fabs(unrev["clip"]["offsetSeconds"].get<double>() - 0.5) < 0.01,
+               "Un-reversing restores the original region");
+
+        std::cout << "    ok: reverse" << std::endl;
+        auto revBefore = studio.getSessionState();
+        auto sim = studio.dryRun([&] { return studio.deleteClip(c["id"], "agent"); });
+        EXPECT(sim["ok"].get<bool>() && sim["dryRun"].get<bool>(), "Dry run reports the simulated result");
+        EXPECT(studio.getSessionState() == revBefore, "Dry run leaves the session unchanged");
+        std::cout << "  PASS: Region import, full duplicate, reverse, region peaks, dry run" << std::endl;
+    }
+
     tmpDir.deleteRecursively();
     std::cout << "ALL AMARTRACK TRACKTION ENGINE TESTS PASSED!" << std::endl;
     return 0;

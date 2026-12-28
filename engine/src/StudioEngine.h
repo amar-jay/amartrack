@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -105,7 +106,8 @@ public:
                      const std::string& actor = "musician");
     json addAudioClip(const std::string& trackId, const std::string& name,
                       const std::string& sourceFilePath, double startBeat,
-                      double lengthBeats = -1.0, const std::string& actor = "musician");
+                      double lengthBeats = -1.0, const std::string& actor = "musician",
+                      const json& region = json::object());
     json generateAudioClip(const std::string& trackId, const std::string& style,
                            double startBeat, int bars, const std::string& actor = "musician");
     json updateClip(const std::string& clipId, const json& patch,
@@ -166,10 +168,19 @@ public:
     juce::File getAudioStorageDir() const { return audioDir_; }
 
     // Utility
-    static std::vector<float> extractWaveformPeaks(const juce::File& wavFile, int numBuckets = 256);
+    static std::vector<float> extractWaveformPeaks(const juce::File& wavFile, int numBuckets = 256,
+                                                   double startSeconds = 0.0, double lengthSeconds = -1.0);
+
+    // Runs a mutation, captures its result, and restores the session exactly.
+    json dryRun(const std::function<json()>& mutation);
 
 private:
     json buildTemplate(const std::string& templateName);
+    // Applies clip fields (shared by updateClip and region import). Returns an error or "".
+    std::string applyClipPatch(te::Clip& clip, const json& patch);
+    juce::File reversedAsset(const juce::File& source, std::string& error);
+    std::vector<float> cachedPeaks(const juce::File& file, double startSeconds, double lengthSeconds, int numBuckets) const;
+    mutable std::map<std::string, std::vector<float>> peakCache_;
     std::string exportEditXml() const;
     bool restoreFromSnapshot(const std::string& editXml, const json& metaJson);
     void pushUndoPoint(const std::string& editXml, const json& metaJson, int rev);

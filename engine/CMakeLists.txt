@@ -2,6 +2,7 @@ set(ENGINE_SOURCES
     src/DrumKitGenerator.cpp
     src/SynthPresets.cpp
     src/DiffEngine.cpp
+    src/Schema.cpp
     src/StudioEngine.cpp
     src/ApiServer.cpp
 )

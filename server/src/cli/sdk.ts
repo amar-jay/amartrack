@@ -3,6 +3,7 @@ import { writeFile, rename, rm } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { EngineClient } from '../engineClient.js';
 import { analyzeWav } from './audio.js';
+import { CueClient, cueBrief, type Cue } from './cues.js';
 import type { SessionState } from '../types.js';
 
 export interface BeatRange {
@@ -56,8 +57,17 @@ const roundBeat = (beat: number) => Math.round(beat * 1000) / 1000;
 export class Amartrack extends EngineClient {
   private runningTransaction = false;
 
-  constructor(baseUrl = process.env.AMARTRACK_ENGINE_URL || 'http://127.0.0.1:48080') {
+  /** The musician's cues, from the studio server (AMARTRACK_SERVER_URL). */
+  readonly cues: CueClient;
+
+  constructor(baseUrl = process.env.AMARTRACK_ENGINE_URL || 'http://127.0.0.1:48080', serverUrl?: string) {
     super(baseUrl.replace(/\/+$/, ''));
+    this.cues = new CueClient(serverUrl);
+  }
+
+  /** A cue with its musical context; with listenDirectory, also renders the passage. */
+  cueBrief(cue: Cue, listenDirectory?: string) {
+    return cueBrief(this, cue, listenDirectory);
   }
 
   private async send<T>(path: string, method = 'GET', body?: unknown): Promise<T> {

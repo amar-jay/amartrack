@@ -234,3 +234,59 @@ test('CLI surfaces conflict codes and refuses --force for ordinary operations', 
   assert.equal(forced.code, 1);
   assert.match(JSON.parse(forced.stderr).error, /--force only applies/);
 });
+
+test('cue-next returns context for the oldest open cue and links resolutions to transactions', async t => {
+  const session = {
+    name: 'Song', tempo: 120, timeSigNumerator: 4, timeSigDenominator: 4, keyRoot: 5, keyScale: 'minor', lengthBeats: 64, revision: 9,
+    tracks: [{
+      id: 'keys', name: 'Keys', type: 'midi', instrumentPreset: 'rhodes', volumeDb: 0, pan: 0, mute: false, solo: false, plugins: [],
+      clips: [{ id: 'c1', trackId: 'keys', type: 'midi', name: 'Chords', startBeat: 0, lengthBeats: 32, muted: false,
+        notes: [{ id: 'n1', pitch: 60, startBeat: 17, lengthBeats: 1, velocity: 90 }, { id: 'n2', pitch: 72, startBeat: 2, lengthBeats: 1, velocity: 90 }] }],
+    }, {
+      id: 'vox', name: 'Vox', type: 'audio', instrumentPreset: 'none', volumeDb: 0, pan: 0, mute: false, solo: false, plugins: [],
+      clips: [{ id: 'take', trackId: 'vox', type: 'audio', name: 'Take 1', startBeat: 16, lengthBeats: 8, muted: false, offsetSeconds: 1.5, sourceEndSeconds: 5.5 }],
+    }],
+  };
+  const cue = { id: 'cue1', text: 'Answer this', kind: 'sample', trackId: 'keys', clipId: 'take', startBeat: 16, endBeat: 24, status: 'open' };
+  const patches: unknown[] = [];
+  const url = await mockEngine(t, async (request, response) => {
+    if (request.url === '/api/session') return sendJson(response, { ok: true, session });
+    if (request.url?.startsWith('/api/cues/next')) return sendJson(response, { ok: true, cue });
+    let body = '';
+    for await (const chunk of request) body += chunk;
+    patches.push({ url: request.url, body: JSON.parse(body) });
+    sendJson(response, { ok: true, cue: { ...cue, ...JSON.parse(body) } });
+  });
+  const next = await cli(url, '--server-url', url, 'cue-next', '--wait', '1', '--ack');
+  assert.equal(next.code, 0, next.stderr);
+  const brief = JSON.parse(next.stdout);
+  assert.equal(brief.revision, 9);
+  assert.deepEqual(brief.range.bars, { first: 5, last: 6 });
+  assert.deepEqual(brief.range.seconds, { start: 8, end: 12 });
+  assert.equal(brief.track.name, 'Keys');
+  assert.equal(brief.sampleClip.offsetSeconds, 1.5);
+  assert.equal(brief.clips.find((c: { id: string }) => c.id === 'c1').notesInRange, 1);
+  const done = await cli(url, '--server-url', url, 'cue-done', 'cue1', 'Added a reply', '--transaction', 'tx7');
+  assert.equal(done.code, 0, done.stderr);
+  assert.deepEqual(patches, [
+    { url: '/api/cues/cue1', body: { status: 'seen' } },
+    { url: '/api/cues/cue1', body: { status: 'done', agentNote: 'Added a reply', transactionId: 'tx7' } },
+  ]);
+});
+
+test('call --dry-run sends the dry-run header and operations --schema attaches engine fields', async t => {
+  const seen: (string | undefined)[] = [];
+  const url = await mockEngine(t, (request, response) => {
+    if (request.url === '/api/schema') {
+      return sendJson(response, { ok: true, schemas: { updateClip: { type: 'object', properties: { gainDb: { type: 'number' } } }, note: { type: 'object' } } });
+    }
+    seen.push(request.headers['x-amartrack-dry-run'] as string | undefined);
+    sendJson(response, { ok: true, dryRun: true });
+  });
+  const dry = await cli(url, 'call', 'deleteMarker', '["m1"]', '--dry-run');
+  assert.equal(dry.code, 0, dry.stderr);
+  assert.deepEqual(seen, ['true']);
+  const ops = JSON.parse((await cli(url, 'operations', '--schema')).stdout);
+  assert.deepEqual(ops.operations.find((o: { name: string }) => o.name === 'updateClip').fields.properties, { gainDb: { type: 'number' } });
+  assert.deepEqual(ops.note, { type: 'object' });
+});

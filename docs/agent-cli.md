@@ -18,6 +18,7 @@ Use `--silent` to suppress npm’s command banner, or invoke `node server/dist/c
 | `transaction_locked` | Another client's transaction owns the session | Wait, re-check `status`, then retry |
 | `revision_conflict` | The session changed since the revision you passed | Re-inspect, rebuild your edit, retry |
 | `render_failed` | The engine could not render the requested audio | Check the range and track IDs in the message |
+| `invalid_argument` | Unknown field, wrong type, bad JSON, or an impossible value (e.g. an offset past the source end) | Fix the request; nothing was changed |
 
 ## The session belongs to the musician
 
@@ -43,7 +44,24 @@ npm run --silent cli -- call updateNote '["CLIP_ID","NOTE_ID",{"velocity":82}]'
 npm run --silent cli -- call quantizeClip '["CLIP_ID",0.25,0.6]'
 ```
 
+`operations --schema` adds the fields of every object argument as JSON Schema, fetched from the engine (`note` describes a MIDI note). The engine rejects unknown fields and wrong types with `invalid_argument` instead of ignoring them. Add `--dry-run` to `call` to validate and simulate a write: the engine runs it, returns the result with `"dryRun": true`, and restores the session exactly. The SDK equivalent is `studio.dryRun = true`.
+
+```sh
+npm run --silent cli -- operations --schema
+npm run --silent cli -- call updateClip '["CLIP_ID",{"offsetSeconds":3.2,"gainDb":-4}]' --dry-run
+```
+
 The `operations` command lists supported method names and their ordered arguments. A `?` marks an optional argument. Omit trailing optional arguments or use `null` in their slots to accept defaults while providing later arguments. Use `call OP -` to read the JSON array from stdin. The mutation catalog includes session settings, tracks, MIDI and audio clips, individual MIDI notes, plugins, markers, and undo and redo. JSON object arguments use the engine field names. MIDI notes use `pitch`, `startBeat`, `lengthBeats`, and `velocity`, with `id` on existing notes.
+
+### Audio regions
+
+An audio clip plays a region of its source file: `offsetSeconds` (alias `sourceStartSeconds`) is the source position at the clip's left edge, and `sourceEndSeconds` is where the region ends. `addAudioClip` accepts the region with the clip, so a chop is created in one step with no intermediate wrong region:
+
+```sh
+npm run --silent cli -- call addAudioClip '["TRACK_ID",{"name":"Chop 3","sourceFile":"/abs/reel.wav","startBeat":16,"sourceStartSeconds":12.4,"sourceEndSeconds":13.9,"gainDb":-3,"fadeOutBeats":0.25}]'
+```
+
+With `lengthBeats` omitted, the clip length follows the region (and `speedRatio`). An offset or end past the source length is an error. `duplicateClip` copies the complete clip (region, gain, fades, pitch, speed, mute, MIDI content offset and notes) with fresh IDs. `updateClip` with `{"reverse": true}` plays the region backwards. It writes a reversed copy of the source to `assets/audio/reversed/` (the original is never modified), records it as `reversedFrom`, and remaps the offset so the same passage is heard backwards; `{"reverse": false}` restores the original. Each audio clip reports `sourceDurationSeconds`, `sourceEndSeconds` and `peaks` for the region it actually plays.
 
 ### Beat coordinates
 
@@ -112,13 +130,40 @@ Use `hasBeforeAudio` and `hasAfterAudio` from `history` to check which transacti
 
 ## Cues from the musician
 
-The musician never chats with you. They mark spots in the web studio (a bar range on a track or the whole song), write what they want there, and record or drop in samples. These arrive as cues, which the CLI reads from the studio server (`AMARTRACK_SERVER_URL`, default `http://127.0.0.1:48090`).
+The musician never chats with you. They mark spots in the web studio (a bar range on a track or the whole song), write what they want there, and record or drop in samples. These arrive as cues, which the CLI reads from the studio server (`AMARTRACK_SERVER_URL`, default `http://127.0.0.1:48090`, or `--server-url`).
 
 ```sh
-npm run --silent cli -- cues                 # open and in-progress cues
-npm run --silent cli -- cues --all           # include resolved cues
-npm run --silent cli -- cue-ack CUE_ID       # tell the musician you're on it
-npm run --silent cli -- cue-done CUE_ID "Added a counter-melody in bars 5–7"
+npm run --silent cli -- cue-next --wait 300 --ack --listen ./listen   # block until a cue arrives, claim it, render its passage
+npm run --silent cli -- cue CUE_ID --listen ./listen                  # context for a specific cue
+npm run --silent cli -- cues --all                                    # every cue, including resolved ones
+npm run --silent cli -- cue-done CUE_ID "Added a counter-melody in bars 5–7" --transaction TRANSACTION_ID
 ```
 
-Each cue has `text`, `kind` (`note` or `sample`), optional `trackId`/`clipId`, and a `startBeat`/`endBeat` range in absolute beats. A `sample` cue points at a freshly recorded or imported audio clip to fit into the song. Workflow: poll `cues`, `cue-ack`, make the change in one titled transaction, `render` to listen, then `cue-done` with a short note. The musician sees status and your note on the cue, plus a review card with A/B audio for the change.
+Each cue has `text`, `kind` (`note` or `sample`), optional `trackId`/`clipId`, and a `startBeat`/`endBeat` range in absolute beats. A `sample` cue points at a freshly recorded or imported audio clip to fit into the song. `cue` and `cue-next` return the cue with its context:
+
+- `revision`: pass it as `expectedRevision` to your transaction so a musician edit in the meantime is caught.
+- `range`: `startBeat`/`endBeat`, the 1-based `bars`, `seconds`, and `wholeSong`. Without a range, a clip cue uses the clip's span.
+- `track`: the marked track's name, instrument, level and plugin types.
+- `sampleClip`: the referenced clip with its source region.
+- `clips`: every clip overlapping the range, with note counts and pitch ranges for MIDI, and source regions for audio.
+- `listen` (with `--listen DIR`): renders of the passage, the full mix plus each cue track, with audio stats.
+
+`cue-next --wait SECONDS` (up to 300) blocks until an open cue exists and returns `{"cue": null}` on timeout, so a loop never needs to poll quickly. `--ack` marks it seen so the musician knows you're on it. `cue-done --transaction` links the cue to the change that answers it (repeat for several), so the musician can audition that review card from the cue.
+
+The loop:
+
+```js
+export default async function (studio) {
+  for (;;) {
+    const { cue } = await studio.cues.next(300);
+    if (!cue) continue;
+    await studio.cues.update(cue.id, { status: 'seen' });
+    const brief = await studio.cueBrief(cue, './listen');
+    const change = await studio.transaction(
+      { title: `Cue: ${cue.text.slice(0, 40)}`, prompt: cue.text, expectedRevision: brief.revision },
+      async (edit) => { /* listen to brief.listen, then edit */ },
+    );
+    await studio.cues.update(cue.id, { status: 'done', agentNote: '…', transactionId: change.transaction.id });
+  }
+}
+```

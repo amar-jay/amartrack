@@ -1,4 +1,5 @@
 #include "ApiServer.h"
+#include "Schema.h"
 
 #include <fstream>
 #include <future>
@@ -73,7 +74,7 @@ json ApiServer::parseBody(const httplib::Request& req) {
     try {
         return json::parse(req.body);
     } catch (...) {
-        return json::object();
+        throw InvalidRequest("Request body is not valid JSON");
     }
 }
 
@@ -101,6 +102,8 @@ json ApiServer::writeGuard(const httplib::Request& req, const json& body) {
     } else if (body.is_object() && body.contains("expectedRevision")) {
         guard["expectedRevision"] = body["expectedRevision"];
     }
+    if (req.has_header("X-Amartrack-Dry-Run") || req.get_param_value("dryRun") == "true"
+        || (body.is_object() && body.value("dryRun", false))) guard["dryRun"] = true;
     return guard;
 }
 
@@ -108,6 +111,7 @@ template <typename Fn>
 json ApiServer::guardedWrite(const json& guard, Fn&& fn) {
     return runOnEngine([this, guard, f = std::forward<Fn>(fn)]() mutable -> json {
         if (auto denied = engine_.checkWrite(guard); !denied.is_null()) return denied;
+        if (guard.value("dryRun", false)) return engine_.dryRun([&f] { return json(f()); });
         return f();
     });
 }
@@ -129,6 +133,25 @@ void ApiServer::broadcastEvent(const std::string& eventName, const json& payload
 }
 
 void ApiServer::registerRoutes() {
+    // Every failure is JSON: invalid input is a 400 with code invalid_argument.
+    server_->set_exception_handler([](const httplib::Request&, httplib::Response& res, std::exception_ptr ep) {
+        try {
+            std::rethrow_exception(ep);
+        } catch (const InvalidRequest& e) {
+            sendJson(res, {{"ok", false}, {"code", "invalid_argument"}, {"error", e.what()}}, 400);
+        } catch (const nlohmann::json::exception& e) {
+            sendJson(res, {{"ok", false}, {"code", "invalid_argument"}, {"error", std::string("Invalid field value: ") + e.what()}}, 400);
+        } catch (const std::exception& e) {
+            sendJson(res, {{"ok", false}, {"code", "internal_error"}, {"error", e.what()}}, 500);
+        } catch (...) {
+            sendJson(res, {{"ok", false}, {"code", "internal_error"}, {"error", "Unknown engine error"}}, 500);
+        }
+    });
+
+    server_->Get("/api/schema", [](const httplib::Request&, httplib::Response& res) {
+        sendJson(res, {{"ok", true}, {"schemas", schemasJson()}});
+    });
+
     server_->Options(R"(.*)", [](const httplib::Request&, httplib::Response& res) {
         res.set_header("Access-Control-Allow-Origin", "*");
         res.set_header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
@@ -219,6 +242,7 @@ void ApiServer::registerRoutes() {
 
     server_->Post("/api/session/new", [this, replaceSession](const httplib::Request& req, httplib::Response& res) {
         auto b = parseBody(req);
+        validateRequest("newSession", b);
         replaceSession(req, res, [this, b] {
             return engine_.newSession(b.value("name", "Untitled Session"),
                                       b.value("tempo", 92.0),
@@ -229,17 +253,20 @@ void ApiServer::registerRoutes() {
 
     server_->Post("/api/session/template", [this, replaceSession](const httplib::Request& req, httplib::Response& res) {
         auto b = parseBody(req);
+        validateRequest("loadTemplate", b);
         replaceSession(req, res, [this, b] { return engine_.loadTemplate(b.value("template", "lofi_sketch")); });
     });
 
     server_->Post("/api/session/save", [this](const httplib::Request& req, httplib::Response& res) {
         auto b = parseBody(req);
+        validateRequest("saveSession", b);
         auto out = runOnEngine([this, b] { return engine_.saveSessionToFile(b.value("filePath", "")); });
         sendResult(res, out);
     });
 
     server_->Post("/api/session/load", [this, replaceSession](const httplib::Request& req, httplib::Response& res) {
         auto b = parseBody(req);
+        validateRequest("loadSession", b);
         auto filePath = b.value("filePath", "");
         if (!juce::File(filePath).existsAsFile()) {
             // Check before guarding so a typo never triggers a forced replacement path.
@@ -262,6 +289,7 @@ void ApiServer::registerRoutes() {
     // Global Transport / Tempo / Key / Master
     server_->Patch("/api/session", [this](const httplib::Request& req, httplib::Response& res) {
         auto b = parseBody(req);
+        validateRequest("updateSession", b);
         std::string actor = b.value("actor", "musician");
         // Playhead and loop changes are transport state, not edits: they are never locked.
         bool transportOnly = true;
@@ -323,6 +351,7 @@ void ApiServer::registerRoutes() {
     // Transactions & Diff Review
     server_->Post("/api/transactions/begin", [this](const httplib::Request& req, httplib::Response& res) {
         auto b = parseBody(req);
+        validateRequest("beginTransaction", b);
         auto guard = writeGuard(req, b);
         guard.erase("transactionToken");  // a new transaction cannot present a token
         auto out = guardedWrite(guard, [this, b] {
@@ -362,6 +391,7 @@ void ApiServer::registerRoutes() {
     // Tracks
     server_->Post("/api/tracks", [this](const httplib::Request& req, httplib::Response& res) {
         auto b = parseBody(req);
+        validateRequest("addTrack", b);
         sendResult(res, guardedWrite(writeGuard(req, b), [this, b] {
             return engine_.addTrack(b.value("name", ""),
                                     b.value("type", "midi"),
@@ -373,6 +403,7 @@ void ApiServer::registerRoutes() {
     server_->Patch(R"(/api/tracks/([^/]+))", [this](const httplib::Request& req, httplib::Response& res) {
         std::string tid = req.matches[1];
         auto b = parseBody(req);
+        validateRequest("updateTrack", b);
         sendResult(res, guardedWrite(writeGuard(req, b), [this, tid, b] {
             return engine_.updateTrack(tid, b, b.value("actor", "musician"));
         }));
@@ -387,6 +418,7 @@ void ApiServer::registerRoutes() {
     server_->Post(R"(/api/tracks/([^/]+)/clips/midi)", [this](const httplib::Request& req, httplib::Response& res) {
         std::string tid = req.matches[1];
         auto b = parseBody(req);
+        validateRequest("addMidiClip", b);
         sendResult(res, guardedWrite(writeGuard(req, b), [this, tid, b] {
             return engine_.addMidiClip(tid,
                                        b.value("name", "MIDI Clip"),
@@ -400,6 +432,7 @@ void ApiServer::registerRoutes() {
     server_->Post(R"(/api/tracks/([^/]+)/clips/audio)", [this](const httplib::Request& req, httplib::Response& res) {
         std::string tid = req.matches[1];
         auto b = parseBody(req);
+        validateRequest("addAudioClip", b);
         sendResult(res, guardedWrite(writeGuard(req, b), [this, tid, b] {
             if (b.contains("generateStyle") && b["generateStyle"].is_string()) {
                 return engine_.generateAudioClip(tid,
@@ -408,18 +441,25 @@ void ApiServer::registerRoutes() {
                                                  b.value("bars", 4),
                                                  b.value("actor", "musician"));
             }
+            json region = json::object();
+            for (const char* key : {"offsetSeconds", "sourceStartSeconds", "sourceEndSeconds", "gainDb", "fadeInBeats",
+                                    "fadeOutBeats", "pitchSemitones", "speedRatio", "reverse", "muted"}) {
+                if (b.contains(key)) region[key] = b[key];
+            }
             return engine_.addAudioClip(tid,
                                         b.value("name", "Audio Clip"),
                                         b.value("sourceFile", ""),
                                         b.value("startBeat", 0.0),
                                         b.value("lengthBeats", -1.0),
-                                        b.value("actor", "musician"));
+                                        b.value("actor", "musician"),
+                                        region);
         }));
     });
 
     server_->Patch(R"(/api/clips/([^/]+))", [this](const httplib::Request& req, httplib::Response& res) {
         std::string cid = req.matches[1];
         auto b = parseBody(req);
+        validateRequest("updateClip", b);
         sendResult(res, guardedWrite(writeGuard(req, b), [this, cid, b] {
             return engine_.updateClip(cid, b, b.value("actor", "musician"));
         }));
@@ -427,6 +467,7 @@ void ApiServer::registerRoutes() {
     server_->Post(R"(/api/clips/([^/]+)/split)", [this](const httplib::Request& req, httplib::Response& res) {
         std::string cid = req.matches[1];
         auto b = parseBody(req);
+        validateRequest("splitClip", b);
         sendResult(res, guardedWrite(writeGuard(req, b), [this, cid, b] {
             return engine_.splitClip(cid, b.value("splitBeat", 0.0), b.value("actor", "musician"));
         }));
@@ -434,6 +475,7 @@ void ApiServer::registerRoutes() {
     server_->Post(R"(/api/clips/([^/]+)/duplicate)", [this](const httplib::Request& req, httplib::Response& res) {
         std::string cid = req.matches[1];
         auto b = parseBody(req);
+        validateRequest("duplicateClip", b);
         sendResult(res, guardedWrite(writeGuard(req, b), [this, cid, b] {
             return engine_.duplicateClip(cid, b.value("targetStartBeat", -1.0), b.value("actor", "musician"));
         }));
@@ -448,6 +490,7 @@ void ApiServer::registerRoutes() {
     server_->Post(R"(/api/clips/([^/]+)/notes)", [this](const httplib::Request& req, httplib::Response& res) {
         std::string cid = req.matches[1];
         auto b = parseBody(req);
+        validateRequest("addNotes", b);
         sendResult(res, guardedWrite(writeGuard(req, b), [this, cid, b] {
             return engine_.addNotes(cid, b.contains("notes") ? b["notes"] : json::array(),
                                     b.value("actor", "musician"));
@@ -456,6 +499,7 @@ void ApiServer::registerRoutes() {
     server_->Put(R"(/api/clips/([^/]+)/notes)", [this](const httplib::Request& req, httplib::Response& res) {
         std::string cid = req.matches[1];
         auto b = parseBody(req);
+        validateRequest("replaceClipNotes", b);
         sendResult(res, guardedWrite(writeGuard(req, b), [this, cid, b] {
             return engine_.replaceClipNotes(cid, b.contains("notes") ? b["notes"] : json::array(),
                                             b.value("actor", "musician"));
@@ -465,6 +509,7 @@ void ApiServer::registerRoutes() {
         std::string cid = req.matches[1];
         std::string nid = req.matches[2];
         auto b = parseBody(req);
+        validateRequest("updateNote", b);
         sendResult(res, guardedWrite(writeGuard(req, b), [this, cid, nid, b] {
             return engine_.updateNote(cid, nid, b, b.value("actor", "musician"));
         }));
@@ -472,6 +517,7 @@ void ApiServer::registerRoutes() {
     server_->Post(R"(/api/clips/([^/]+)/notes/delete)", [this](const httplib::Request& req, httplib::Response& res) {
         std::string cid = req.matches[1];
         auto b = parseBody(req);
+        validateRequest("deleteNotes", b);
         std::vector<std::string> ids;
         if (b.contains("noteIds") && b["noteIds"].is_array()) {
             for (const auto& id : b["noteIds"]) ids.push_back(id.get<std::string>());
@@ -483,6 +529,7 @@ void ApiServer::registerRoutes() {
     server_->Post(R"(/api/clips/([^/]+)/quantize)", [this](const httplib::Request& req, httplib::Response& res) {
         std::string cid = req.matches[1];
         auto b = parseBody(req);
+        validateRequest("quantizeClip", b);
         sendResult(res, guardedWrite(writeGuard(req, b), [this, cid, b] {
             return engine_.quantizeClip(cid, b.value("gridBeats", 0.25), b.value("strength", 1.0),
                                         b.value("actor", "musician"));
@@ -491,6 +538,7 @@ void ApiServer::registerRoutes() {
     server_->Post(R"(/api/clips/([^/]+)/humanize)", [this](const httplib::Request& req, httplib::Response& res) {
         std::string cid = req.matches[1];
         auto b = parseBody(req);
+        validateRequest("humanizeClip", b);
         sendResult(res, guardedWrite(writeGuard(req, b), [this, cid, b] {
             return engine_.humanizeClip(cid, b.value("timingBeats", 0.03), b.value("velocityRange", 12),
                                         b.value("actor", "musician"));
@@ -499,6 +547,7 @@ void ApiServer::registerRoutes() {
     server_->Post(R"(/api/clips/([^/]+)/transpose)", [this](const httplib::Request& req, httplib::Response& res) {
         std::string cid = req.matches[1];
         auto b = parseBody(req);
+        validateRequest("transposeClip", b);
         sendResult(res, guardedWrite(writeGuard(req, b), [this, cid, b] {
             return engine_.transposeClip(cid, b.value("semitones", 0), b.value("actor", "musician"));
         }));
@@ -508,6 +557,7 @@ void ApiServer::registerRoutes() {
     server_->Post(R"(/api/tracks/([^/]+)/plugins)", [this](const httplib::Request& req, httplib::Response& res) {
         std::string tid = req.matches[1];
         auto b = parseBody(req);
+        validateRequest("addPlugin", b);
         sendResult(res, guardedWrite(writeGuard(req, b), [this, tid, b] {
             return engine_.addPlugin(tid, b.value("type", "reverb"), b.value("actor", "musician"));
         }));
@@ -516,6 +566,7 @@ void ApiServer::registerRoutes() {
         std::string tid = req.matches[1];
         std::string pid = req.matches[2];
         auto b = parseBody(req);
+        validateRequest("updatePlugin", b);
         sendResult(res, guardedWrite(writeGuard(req, b), [this, tid, pid, b] {
             return engine_.updatePlugin(tid, pid, b, b.value("actor", "musician"));
         }));
@@ -530,6 +581,7 @@ void ApiServer::registerRoutes() {
     // Markers
     server_->Post("/api/markers", [this](const httplib::Request& req, httplib::Response& res) {
         auto b = parseBody(req);
+        validateRequest("addMarker", b);
         sendResult(res, guardedWrite(writeGuard(req, b), [this, b] {
             return engine_.addMarker(b.value("name", "Section"), b.value("beat", 0.0),
                                      b.value("color", "#f59e0b"), b.value("actor", "musician"));

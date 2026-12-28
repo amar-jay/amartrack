@@ -22,6 +22,8 @@ export class EngineClient {
   transactionToken: string | undefined;
   /** When set, writes are rejected by the engine unless the session is at this revision. */
   expectedRevision: number | undefined;
+  /** When true, writes are simulated by the engine and the session is left unchanged. */
+  dryRun = false;
 
   constructor(public readonly baseUrl = process.env.AMARTRACK_ENGINE_URL || 'http://127.0.0.1:48080') {}
 
@@ -29,6 +31,7 @@ export class EngineClient {
     const headers: Record<string, string> = {};
     if (this.transactionToken) headers['X-Amartrack-Transaction'] = this.transactionToken;
     if (this.expectedRevision !== undefined) headers['X-Amartrack-Expected-Revision'] = String(this.expectedRevision);
+    if (this.dryRun) headers['X-Amartrack-Dry-Run'] = 'true';
     return headers;
   }
 
@@ -118,6 +121,10 @@ export class EngineClient {
     return aborted;
   }
 
+  schemas() {
+    return this.request<{ ok: boolean; schemas: Record<string, unknown> }>('/api/schema');
+  }
+
   sessionStatus() {
     return this.request<{ ok: boolean; status: SessionStatus }>('/api/session/status');
   }
@@ -191,6 +198,17 @@ export class EngineClient {
       lengthBeats?: number;
       bars?: number;
       actor?: string;
+      /** Region fields, applied atomically with creation. */
+      offsetSeconds?: number;
+      sourceStartSeconds?: number;
+      sourceEndSeconds?: number;
+      gainDb?: number;
+      fadeInBeats?: number;
+      fadeOutBeats?: number;
+      pitchSemitones?: number;
+      speedRatio?: number;
+      reverse?: boolean;
+      muted?: boolean;
     }
   ) {
     return this.request<{ ok: boolean; clip: any; session: SessionState }>(
