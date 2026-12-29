@@ -24,6 +24,12 @@ export interface PlayOptions {
   loopEnabled: boolean;
   loopStartBeat: number;
   loopEndBeat: number;
+  /**
+   * Song time (seconds) at which this file begins. 0 for full-song renders; for a
+   * transaction's passage render it is audition.before/after.startSeconds. All
+   * positions (startBeat, loop, playhead) stay in song time.
+   */
+  fileStartSec?: number;
   onBeat: (beat: number) => void;
   onStop: () => void;
 }
@@ -51,6 +57,7 @@ class StudioAudioPlayer {
   private loopStartSec = 0;
   private loopEndSec = 8;
   private bpm = 90;
+  private fileStartSec = 0;
   private rafId: number | null = null;
   private onBeatCallback: ((beat: number) => void) | null = null;
   private onStopCallback: (() => void) | null = null;
@@ -180,17 +187,17 @@ class StudioAudioPlayer {
     }
 
     this.currentBuffer = buffer;
+    this.fileStartSec = Math.max(0, options.fileStartSec ?? 0);
     this.bpm = Math.max(40, options.bpm);
     const secPerBeat = 60 / this.bpm;
+    const fileEndSec = this.fileStartSec + buffer.duration;
     this.loopEnabled = options.loopEnabled;
-    this.loopStartSec = Math.max(0, options.loopStartBeat * secPerBeat);
-    this.loopEndSec = Math.min(
-      buffer.duration,
-      Math.max(this.loopStartSec + 0.25, options.loopEndBeat * secPerBeat)
-    );
+    this.loopStartSec = Math.max(this.fileStartSec, options.loopStartBeat * secPerBeat);
+    this.loopEndSec = Math.min(fileEndSec, Math.max(this.loopStartSec + 0.25, options.loopEndBeat * secPerBeat));
     this.onBeatCallback = options.onBeat;
     this.onStopCallback = options.onStop;
 
+    // offsetSec is song time; the buffer is read at offsetSec - fileStartSec.
     let offsetSec = Math.max(0, options.startBeat * secPerBeat);
     if (this.loopEnabled && this.loopEndSec > this.loopStartSec + 0.2) {
       if (offsetSec >= this.loopEndSec || offsetSec < this.loopStartSec) {
@@ -199,16 +206,16 @@ class StudioAudioPlayer {
             ? this.loopStartSec + ((offsetSec - this.loopStartSec) % (this.loopEndSec - this.loopStartSec))
             : this.loopStartSec;
       }
-    } else if (offsetSec >= buffer.duration) {
-      offsetSec = 0;
+    } else if (offsetSec >= fileEndSec || offsetSec < this.fileStartSec) {
+      offsetSec = this.fileStartSec;
     }
 
     const src = ctx.createBufferSource();
     src.buffer = buffer;
     if (this.loopEnabled && this.loopEndSec > this.loopStartSec + 0.2) {
       src.loop = true;
-      src.loopStart = this.loopStartSec;
-      src.loopEnd = this.loopEndSec;
+      src.loopStart = this.loopStartSec - this.fileStartSec;
+      src.loopEnd = this.loopEndSec - this.fileStartSec;
     }
 
     const fadeGain = ctx.createGain();
@@ -232,7 +239,7 @@ class StudioAudioPlayer {
       }
     };
 
-    src.start(now, offsetSec);
+    src.start(now, offsetSec - this.fileStartSec);
     this.startRaf();
   }
 
@@ -242,17 +249,17 @@ class StudioAudioPlayer {
   updateLoop(enabled: boolean, startBeat: number, endBeat: number, bpm?: number): void {
     if (bpm && bpm >= 40) this.bpm = bpm;
     const secPerBeat = 60 / this.bpm;
-    const maxDur = this.currentBuffer ? this.currentBuffer.duration : 600;
+    const fileEndSec = this.fileStartSec + (this.currentBuffer ? this.currentBuffer.duration : 600);
     this.loopEnabled = enabled;
-    this.loopStartSec = Math.max(0, startBeat * secPerBeat);
-    this.loopEndSec = Math.min(maxDur, Math.max(this.loopStartSec + 0.25, endBeat * secPerBeat));
+    this.loopStartSec = Math.max(this.fileStartSec, startBeat * secPerBeat);
+    this.loopEndSec = Math.min(fileEndSec, Math.max(this.loopStartSec + 0.25, endBeat * secPerBeat));
 
     if (this.source && this.isPlayingState) {
       const canLoop = this.loopEnabled && this.loopEndSec > this.loopStartSec + 0.2;
       this.source.loop = canLoop;
       if (canLoop) {
-        this.source.loopStart = this.loopStartSec;
-        this.source.loopEnd = this.loopEndSec;
+        this.source.loopStart = this.loopStartSec - this.fileStartSec;
+        this.source.loopEnd = this.loopEndSec - this.fileStartSec;
       }
     }
   }
@@ -301,7 +308,7 @@ class StudioAudioPlayer {
         posSec = this.loopStartSec + ((posSec - this.loopStartSec) % span);
       }
     } else {
-      posSec = Math.min(this.currentBuffer.duration, posSec);
+      posSec = Math.min(this.fileStartSec + this.currentBuffer.duration, posSec);
     }
     return (posSec * this.bpm) / 60;
   }

@@ -243,11 +243,28 @@ function defaultSelection(session: SessionState, trackId: string | null, clipId:
   return { selectedTrackId: track?.id ?? null, selectedClipId: clip?.id ?? null };
 }
 
-function txAudio(tx: TransactionRecord | undefined | null, mode: 'before' | 'after') {
+/** The passage render of a transaction, when one exists and covers what is being played. */
+function passageCovers(tx: TransactionRecord, beat: number, session: SessionState | null) {
+  const a = tx.audition;
+  if (!a || a.scope !== 'passage' || !a.passageAvailable) return false;
+  if (session?.loopEnabled) return session.loopStartBeat >= a.startBeat && session.loopEndBeat <= a.endBeat;
+  return beat >= a.startBeat && beat < a.endBeat;
+}
+
+/**
+ * A/B audio for a transaction. Uses the passage render (only the changed bars, starting
+ * at audition.startBeat) when it covers the playhead or loop, else the full-song render
+ * (from beat 0, rendered on demand). Both are aligned to song time via fileStartSec.
+ */
+function txAudio(tx: TransactionRecord | undefined | null, mode: 'before' | 'after', beat = 0, session: SessionState | null = null) {
   if (!tx) return null;
   if (mode === 'before' && !tx.hasBeforeAudio) return null;
   if (mode === 'after' && !tx.hasAfterAudio) return null;
-  return { url: `/api/engine/audio/transactions/${enc(tx.id)}/${mode}`, key: `tx:${tx.id}:${mode}` };
+  const base = `/api/engine/audio/transactions/${enc(tx.id)}/${mode}`;
+  if (passageCovers(tx, beat, session)) {
+    return { url: `${base}?scope=passage`, key: `tx:${tx.id}:${mode}:passage`, fileStartSec: tx.audition![mode].startSeconds };
+  }
+  return { url: base, key: `tx:${tx.id}:${mode}`, fileStartSec: 0 };
 }
 
 // Module-level coordination state
@@ -272,26 +289,24 @@ function rememberOwn(rev: number | undefined) {
 
 export const useStudioStore = create<StudioStore>((set, get) => {
   // ---------------------------------------------------------------- playback
-  const currentSource = () => {
+  const currentSource = (beat: number) => {
     const s = get();
     if (s.auditionMode !== 'live' && s.reviewTxId) {
-      const a = txAudio(
-        s.history.find((h) => h.id === s.reviewTxId),
-        s.auditionMode
-      );
+      const a = txAudio(s.history.find((h) => h.id === s.reviewTxId), s.auditionMode, beat, s.session);
       if (a) return a;
     }
     const rev = s.session?.audioRevision ?? 0;
-    return { url: `/api/engine/audio/mix?rev=${rev}`, key: `mix:${rev}` };
+    return { url: `/api/engine/audio/mix?rev=${rev}`, key: `mix:${rev}`, fileStartSec: 0 };
   };
 
   const playOptions = (startBeat: number): PlayOptions | null => {
     const s = get();
     if (!s.session) return null;
-    const src = currentSource();
+    const src = currentSource(startBeat);
     return {
       url: src.url,
       cacheKey: src.key,
+      fileStartSec: src.fileStartSec,
       startBeat,
       bpm: s.session.tempo,
       loopEnabled: s.session.loopEnabled,
@@ -335,6 +350,7 @@ export const useStudioStore = create<StudioStore>((set, get) => {
     set({ session: next, connection: 'online', ...extra, ...sel, selectedNoteIds });
     if (prev?.tempo !== next.tempo || prev?.loopEnabled !== next.loopEnabled || prev?.loopStartBeat !== next.loopStartBeat || prev?.loopEndBeat !== next.loopEndBeat) {
       audioPlayer.updateLoop(next.loopEnabled, next.loopStartBeat, next.loopEndBeat, next.tempo);
+      if (get().isPlaying && get().auditionMode !== 'live') void hotSwap();
     }
     scheduleLiveHotSwap(prev?.audioRevision, next);
   };
@@ -771,8 +787,11 @@ export const useStudioStore = create<StudioStore>((set, get) => {
     auditionTransaction: async (txId, mode) => {
       await get().setAuditionMode(mode, txId);
       if (!get().isPlaying && get().auditionMode === mode) {
-        const range = touchedRange(get().history.find((h) => h.id === txId), get().session);
-        await get().play(range && !get().session?.loopEnabled ? range.start : undefined);
+        const tx = get().history.find((h) => h.id === txId);
+        const passage = tx?.audition?.scope === 'passage' ? tx.audition.startBeat : undefined;
+        const range = touchedRange(tx, get().session);
+        const start = passage ?? range?.start;
+        await get().play(start !== undefined && !get().session?.loopEnabled ? start : undefined);
       }
     },
     loopTransaction: async (txId) => {
@@ -856,6 +875,7 @@ export const useStudioStore = create<StudioStore>((set, get) => {
       audioPlayer.updateLoop(enabled, s0, e0, get().session?.tempo);
       const cur = get().session;
       if (cur) set({ session: { ...cur, loopEnabled: enabled, loopStartBeat: s0, loopEndBeat: e0 } });
+      if (get().isPlaying && get().auditionMode !== 'live') void hotSwap();
       await mutate(
         () =>
           api<{ session: SessionState }>('/api/engine/session', {

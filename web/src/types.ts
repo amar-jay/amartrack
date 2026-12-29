@@ -168,6 +168,22 @@ export interface TransactionRecord {
   diff: SessionDiff;
   hasBeforeAudio: boolean;
   hasAfterAudio: boolean;
+  /** Passage-scoped A/B (grouped transactions); null for single edits. */
+  audition?: TransactionAudition | null;
+}
+
+export interface TransactionAudition {
+  scope: 'passage' | 'song' | 'none';
+  /** Beat range of the passage renders (bar-aligned). */
+  startBeat: number;
+  endBeat: number;
+  songEndBeat: number;
+  changedStartBeat?: number;
+  changedEndBeat?: number;
+  before: { startSeconds: number; endSeconds: number };
+  after: { startSeconds: number; endSeconds: number };
+  passageAvailable: boolean;
+  reason?: string;
 }
 
 export interface SavedSessionInfo {
