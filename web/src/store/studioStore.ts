@@ -211,6 +211,8 @@ interface StudioStore {
   addPlugin: (trackId: string, type: string) => Promise<void>;
   updatePlugin: (trackId: string, pluginId: string, patch: Record<string, unknown>) => Promise<void>;
   removePlugin: (trackId: string, pluginId: string) => Promise<void>;
+  /** Send a track to a bus track (post-fader unless preFader). */
+  addSend: (trackId: string, busTrackId: string, levelDb?: number, preFader?: boolean) => Promise<void>;
 
   // Markers
   addMarker: (name: string, beat: number) => Promise<void>;
@@ -1263,6 +1265,14 @@ export const useStudioStore = create<StudioStore>((set, get) => {
         api<{ session: SessionState }>(`/api/engine/tracks/${enc(trackId)}/plugins/${enc(pluginId)}`, {
           method: 'PATCH',
           ...json({ ...patch, actor: 'musician' }),
+        })
+      );
+    },
+    addSend: async (trackId, busTrackId, levelDb = -12, preFader = false) => {
+      await mutate(() =>
+        api<{ session: SessionState }>(`/api/engine/tracks/${enc(trackId)}/sends`, {
+          method: 'POST',
+          ...json({ busTrackId, levelDb, preFader, actor: 'musician' }),
         })
       );
     },

@@ -1,5 +1,5 @@
 import { memo, useRef, useState } from 'react';
-import { AudioLines, Clipboard, Drum, Palette, Pencil, Piano, Plus, SlidersHorizontal, Split, Trash2 } from 'lucide-react';
+import { AudioLines, Clipboard, Drum, Palette, Pencil, Piano, Plus, SlidersHorizontal, Split, Trash2, X } from 'lucide-react';
 import { useStudioStore } from '../../store/studioStore';
 import { useSettings } from '../../store/settingsStore';
 import { INSTRUMENT_PRESETS, presetInfo, Track } from '../../types';
@@ -37,6 +37,8 @@ export const TrackHeader = memo(function TrackHeader({ track, height, change }: 
   const [name, setName] = useState(track.name);
   const [colorOpen, setColorOpen] = useState(false);
   const colorAnchor = useRef<HTMLButtonElement>(null);
+  const [sendsOpen, setSendsOpen] = useState(false);
+  const sendsAnchor = useRef<HTMLButtonElement>(null);
   const preset = presetInfo(track.instrumentPreset);
   const tracks = useStudioStore((s) => s.session?.tracks);
   const sends = track.plugins.filter((p) => p.type === 'send');
@@ -58,6 +60,7 @@ export const TrackHeader = memo(function TrackHeader({ track, height, change }: 
     openMenu(e.clientX, e.clientY, [
       { label: 'Rename', icon: <Pencil size={13} />, onSelect: () => { setName(track.name); setEditing(true); } },
       { label: 'Change colour…', icon: <Palette size={13} />, onSelect: () => setColorOpen(true) },
+      ...(track.type !== 'bus' ? [{ label: 'Sends…', icon: <Split size={13} className="rotate-180" />, onSelect: () => setSendsOpen(true) }] : []),
       {
         label: 'Copy reference for agent',
         icon: <Clipboard size={13} />,
@@ -106,6 +109,12 @@ export const TrackHeader = memo(function TrackHeader({ track, height, change }: 
           ))}
         </div>
       </Popover>
+
+      {track.type !== 'bus' && (
+        <Popover open={sendsOpen} onClose={() => setSendsOpen(false)} anchor={compact ? colorAnchor : sendsAnchor} width={264}>
+          <SendsEditor track={track} />
+        </Popover>
+      )}
 
       <div className="flex min-w-0 flex-1 flex-col justify-center gap-1 py-1.5 pl-2.5 pr-2">
         <div className="flex min-w-0 items-center gap-1.5">
@@ -180,7 +189,17 @@ export const TrackHeader = memo(function TrackHeader({ track, height, change }: 
                 ? `${preset.label} · ${preset.engine}`
                 : track.instrumentPreset}
             {fxCount > 0 && ` · ${fxCount} fx`}
-            {sends.map((p) => ` · → ${nameOf(p.busTrackId)}`).join('')}
+            {track.type !== 'bus' && (
+              <button
+                ref={sendsAnchor}
+                className="ml-1 rounded px-1 text-faint hover:bg-fg/[0.07] hover:text-fg"
+                title="Sends to bus tracks (shared reverb or delay)"
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={() => setSendsOpen((o) => !o)}
+              >
+                {sends.length ? sends.map((p) => `→ ${nameOf(p.busTrackId)}`).join(' ') : '+ send'}
+              </button>
+            )}
           </div>
         )}
         <div className="flex items-center gap-2 pl-[19px]">
@@ -203,6 +222,75 @@ export const TrackHeader = memo(function TrackHeader({ track, height, change }: 
     </div>
   );
 });
+
+/** Sends from this track to bus tracks: level, pre/post fader, remove, add. */
+function SendsEditor({ track }: { track: Track }) {
+  const tracks = useStudioStore((s) => s.session?.tracks) ?? [];
+  const updatePlugin = useStudioStore((s) => s.updatePlugin);
+  const removePlugin = useStudioStore((s) => s.removePlugin);
+  const addSend = useStudioStore((s) => s.addSend);
+  const sends = track.plugins.filter((p) => p.type === 'send');
+  const buses = tracks.filter((t) => t.type === 'bus');
+  const unused = buses.filter((b) => !sends.some((p) => p.busTrackId === b.id));
+  return (
+    <div className="space-y-2 p-1.5">
+      <div className="label px-0.5">Sends</div>
+      {sends.length === 0 && <div className="px-0.5 text-xs text-faint">No sends yet.</div>}
+      {sends.map((p) => {
+        const bus = tracks.find((t) => t.id === p.busTrackId);
+        return (
+          <div key={p.id} className="space-y-1 rounded-lg border border-line bg-sunken p-2">
+            <div className="flex items-center gap-1.5 text-xs">
+              <TrackIcon type="bus" size={11} />
+              <span className="min-w-0 flex-1 truncate text-fg/90">{bus?.name ?? 'Missing bus'}</span>
+              <button
+                className={cx('rounded px-1.5 py-0.5 text-2xs', p.preFader ? 'bg-brand/15 text-brand' : 'text-faint hover:text-fg')}
+                title={p.preFader ? 'Pre-fader: ignores the track volume. Click for post-fader.' : 'Post-fader: follows the track volume. Click for pre-fader.'}
+                onClick={() => void updatePlugin(track.id, p.id, { preFader: !p.preFader })}
+              >
+                {p.preFader ? 'PRE' : 'POST'}
+              </button>
+              <IconButton label="Remove send" size="xs" onClick={() => void removePlugin(track.id, p.id)}>
+                <X size={12} />
+              </IconButton>
+            </div>
+            <div className="flex items-center gap-2">
+              <HSlider
+                label={`Send to ${bus?.name ?? 'bus'}`}
+                value={p.levelDb ?? -12}
+                min={-60}
+                max={6}
+                defaultValue={-12}
+                toPos={dbToPos}
+                fromPos={(v) => Math.round(posToDb(v) * 10) / 10}
+                format={(v) => `${formatDb(v)} dB`}
+                className="flex-1"
+                onCommit={(v) => void updatePlugin(track.id, p.id, { levelDb: v })}
+              />
+              <span className="lcd w-9 shrink-0 text-right text-2xs text-subtle">{formatDb(p.levelDb ?? -12)}</span>
+            </div>
+          </div>
+        );
+      })}
+      {unused.length > 0 ? (
+        <div className="space-y-0.5 border-t border-line pt-1.5">
+          {unused.map((b) => (
+            <button
+              key={b.id}
+              className="flex h-7 w-full items-center gap-1.5 rounded-md px-1.5 text-left text-sm text-fg/90 hover:bg-fg/[0.07]"
+              onClick={() => void addSend(track.id, b.id)}
+            >
+              <Plus size={12} className="text-subtle" />
+              Send to {b.name}
+            </button>
+          ))}
+        </div>
+      ) : (
+        buses.length === 0 && <div className="px-0.5 text-2xs text-faint">Add a Return bus from the + menu to share reverb or delay.</div>
+      )}
+    </div>
+  );
+}
 
 function MuteSolo({
   label,
