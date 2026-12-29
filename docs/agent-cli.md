@@ -65,7 +65,7 @@ npm run --silent cli -- call updatePlugin '["VOX_DOUBLE_ID","PLUGIN_ID",{"parame
 npm run --silent cli -- call updatePlugin '["VOX_ID","REVERB_ID",{"impulseResponse":"hall"}]'
 ```
 
-- `vocal_chain` adds, in order: a high-pass at 90 Hz, a compressor (3:1 at -18 dB, 8 ms attack, 120 ms release, +4 dB makeup), an EQ (−2.5 dB low shelf at 250 Hz, +2.5 dB at 3.2 kHz, +2 dB high shelf at 11 kHz), a de-esser (6.5 kHz, -28 dB, up to 8 dB) and a plate convolution reverb at 18% mix. The response lists the five plugins so you can tune them. There is no pitch correction yet.
+- `vocal_chain` adds, in order: a high-pass at 90 Hz, a compressor (3:1 at -18 dB, 8 ms attack, 120 ms release, +4 dB makeup), an EQ (−2.5 dB low shelf at 250 Hz, +2.5 dB at 3.2 kHz, +2 dB high shelf at 11 kHz), a de-esser (6.5 kHz, -28 dB, up to 8 dB) and a plate convolution reverb at 18% mix. The response lists the five plugins so you can tune them. For pitch correction see `tune` below.
 - `highpass` is the filter plugin in high-pass mode (100 Hz by default). Filter plugins report `mode`; switch with `{"mode":"lowpass"|"highpass"}`.
 - `pitchshift` transposes the track's audio (`semitones up`, -12..12-ish range from its parameters) using SoundTouch. Duplicate a vocal to another track and shift it for octave or harmony doubles; for one clip, `pitchSemitones` on the clip also works.
 - `impulse_response` is a convolution reverb. It starts with the generated `room` impulse; `{"impulseResponse": "room" | "plate" | "hall"}` swaps in another generated impulse, or pass an absolute engine path to a WAV impulse. The impulse is stored inside the session. Parameters: `mix` (0 dry … 1 wet), `gain`, low/high cut and filter Q.
@@ -200,6 +200,30 @@ npm run --silent cli -- pitch --track VOX_ID --start 32 --end 48    # the render
 - `sibilance.events`: `{startBeat, endBeat, peakHighBandDb}` where energy above 5 kHz dominates a loud signal; `count` and `loudestHighBandDb` summarise. Compare before and after a de-esser on the track render.
 
 Tracking is YIN, for one voice at a time from 70 Hz to 1 kHz; chords and dense mixes give unreliable notes. The clip form is the most accurate for intonation. At most 10 minutes per call.
+
+### Pitch correction
+
+`updateClip` with `tune` corrects the intonation of an audio clip offline. It analyses the original take, builds a correction curve toward the target notes, and pitch-shifts the clip's region (SoundTouch, latency-compensated, so timing is unchanged). The result is a new asset in `assets/audio/tuned/` with a `.json` report beside it; the original take is never modified, re-tuning always starts from it, and `{"tune": false}` restores it.
+
+```sh
+npm run --silent cli -- pitch --clip CLIP_ID                                              # listen and read first
+npm run --silent cli -- call updateClip '["CLIP_ID",{"tune":{}}]'                          # snap to the session key, keep vibrato
+npm run --silent cli -- call updateClip '["CLIP_ID",{"tune":{"strength":0.6,"retuneMs":80}}]'   # gentler
+npm run --silent cli -- call updateClip '["CLIP_ID",{"tune":{"notes":[{"startBeat":33.5,"note":"E4"}],"onlyListedNotes":true}}]'
+npm run --silent cli -- call updateClip '["CLIP_ID",{"tune":false}]'                       # back to the original
+npm run --silent cli -- pitch --clip CLIP_ID                                              # verify
+```
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `scale` | `key` | Targets: the nearest note in the session key (`keyRoot`/`keyScale`), or `chromatic` (nearest semitone) |
+| `strength` | 1 | 0..1 fraction of the distance to the target (0.5 halves each error) |
+| `preserveVibrato` | true | Shift each note by one amount (its median to the target), keeping vibrato and slides. `false` flattens pitch toward the target frame by frame (the hard-tune sound) |
+| `retuneMs` | 40 | How quickly the correction reaches its target at note changes; 0 is instant |
+| `notes` | [] | Per-note targets `[{startBeat, endBeat?, note: "E4" \| midi}]`; a sung note overlapping `startBeat..endBeat` goes to that pitch (any interval up to an octave). Use beats from `pitch` |
+| `onlyListedNotes` | false | Correct only the notes in `notes`, leave the rest as sung |
+
+Automatic targets move a note at most one semitone; listed notes can move further. The clip reports `tuned`, `tunedFrom` and `tune` (`settings`, plus `corrections`: `{startBeat, endBeat, from, fromCents, to, shiftCents, listed}` per note). Tuning works on one voice; un-reverse a clip before tuning it, and remove tuning before reversing. `addAudioClip` also accepts `tune` to import a take already corrected.
 
 ### De-esser
 

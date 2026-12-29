@@ -370,6 +370,11 @@ json StudioEngine::serializeClip(te::Clip& clip, const std::string& trackId) con
         j["pitchSemitones"] = waveClip->getPitchChange();
         j["speedRatio"] = waveClip->getSpeedRatio();
         j["reversed"] = clip.state.hasProperty(kAmarReversedFrom);
+        j["tuned"] = clip.state.hasProperty("amarTunedFrom");
+        if (j["tuned"].get<bool>()) {
+            j["tunedFrom"] = clip.state.getProperty("amarTunedFrom").toString().toStdString();
+            try { j["tune"] = json::parse(clip.state.getProperty("amarTune").toString().toStdString()); } catch (...) {}
+        }
         if (j["reversed"].get<bool>()) j["reversedFrom"] = clip.state.getProperty(kAmarReversedFrom).toString().toStdString();
         // Peaks cover the region the clip actually plays, not the whole source file.
         double regionStart = pos.getOffset().inSeconds();
@@ -1958,7 +1963,24 @@ std::string StudioEngine::applyClipPatch(te::Clip& clipRef, const json& patch) {
     auto* waveClip = dynamic_cast<te::WaveAudioClip*>(clip);
     double secPerBeat = 60.0 / std::max(40.0, edit_->tempoSequence.getTempo(0)->getBpm());
 
+    if (patch.contains("tune")) {
+        if (!waveClip) return "tune applies to audio clips";
+        if (patch["tune"].is_boolean() && !patch["tune"].get<bool>()) {
+            auto error = untuneClip(*waveClip);
+            if (!error.empty()) return error;
+        } else if (patch["tune"].is_object() || (patch["tune"].is_boolean() && patch["tune"].get<bool>())) {
+            json report;
+            auto error = tuneClip(*waveClip, patch["tune"].is_object() ? patch["tune"] : json::object(), report);
+            if (!error.empty()) return error;
+        } else {
+            return "tune must be an options object, true, or false";
+        }
+    }
     // Reverse first: it swaps the source and remaps the offset, so later fields apply to the new source.
+    if (waveClip && patch.contains("reverse") && patch["reverse"].is_boolean() && clip->state.hasProperty("amarTunedFrom")
+        && patch["reverse"].get<bool>()) {
+        return "Remove tuning ({\"tune\": false}) before reversing the clip";
+    }
     if (waveClip && patch.contains("reverse") && patch["reverse"].is_boolean()) {
         bool want = patch["reverse"].get<bool>();
         bool is = clip->state.hasProperty(kAmarReversedFrom);

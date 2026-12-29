@@ -7,6 +7,7 @@ set(ENGINE_SOURCES
     src/SelectiveRevert.cpp
     src/DeEsser.cpp
     src/PitchAnalysis.cpp
+    src/Tuning.cpp
     src/ApiServer.cpp
 )
 

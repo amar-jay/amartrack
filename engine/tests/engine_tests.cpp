@@ -539,6 +539,65 @@ int runAmartrackEngineTests() {
         std::cout << "  PASS: De-esser and pitch/sibilance analysis" << std::endl;
     }
 
+    // 17. Offline pitch correction.
+    {
+        const double sr = 44100.0;
+        // 0-0.9 s: D4 30 cents flat with 5 Hz vibrato (±15 c); 1.0-1.9 s: F4 in tune.
+        juce::AudioBuffer<float> take(1, static_cast<int>(sr * 2.0));
+        double phase = 0.0;
+        for (int i = 0; i < take.getNumSamples(); ++i) {
+            double t = i / sr, hz = 0.0;
+            if (t < 0.9) hz = 293.66 * std::pow(2.0, (-30.0 + 15.0 * std::sin(2 * M_PI * 5.0 * t)) / 1200.0);
+            else if (t >= 1.0 && t < 1.9) hz = 349.23;
+            phase += 2 * M_PI * hz / sr;
+            take.setSample(0, i, hz > 0 ? 0.4f * static_cast<float>(std::sin(phase)) : 0.0f);
+        }
+        auto wavFile = tmpDir.getChildFile("flat-take.wav");
+        {
+            juce::WavAudioFormat wav;
+            auto stream = std::unique_ptr<juce::FileOutputStream>(wavFile.createOutputStream());
+            std::unique_ptr<juce::AudioFormatWriter> w(wav.createWriterFor(stream.get(), sr, 1, 24, {}, 0));
+            stream.release();
+            w->writeFromAudioSampleBuffer(take, 0, take.getNumSamples());
+        }
+        studio.setKey(2, "minor", "agent");  // D minor: D4 and F4 are in key
+        auto vox = studio.addTrack("Lead", "audio", "none", "", "agent");
+        std::string voxId = vox["track"]["id"];
+        auto added = studio.addAudioClip(voxId, "Take", wavFile.getFullPathName().toStdString(), 80.0, -1.0, "agent");
+        std::string clipId = added["clip"]["id"];
+        double lengthBefore = added["clip"]["lengthBeats"];
+
+        auto before = studio.analyzeAudio("", clipId, -1.0, -1.0)["pitch"]["notes"];
+        EXPECT(before.size() >= 2 && before[0]["note"] == "D4" && before[0]["cents"].get<double>() < -20.0, "Take starts flat: " + before.dump().substr(0, 300));
+
+        auto tuned = studio.updateClip(clipId, {{"tune", {{"strength", 1.0}, {"retuneMs", 20.0}}}}, "agent");
+        EXPECT(tuned["ok"].get<bool>() && tuned["clip"]["tuned"].get<bool>(), "Tuning succeeds: " + tuned.dump().substr(0, 300));
+        EXPECT(std::fabs(tuned["clip"]["lengthBeats"].get<double>() - lengthBefore) < 1e-6, "Clip length unchanged");
+        EXPECT(juce::File(tuned["clip"]["tunedFrom"].get<std::string>()) == wavFile, "Original take is recorded");
+        auto after = studio.analyzeAudio("", clipId, -1.0, -1.0)["pitch"]["notes"];
+        EXPECT(after.size() >= 2 && after[0]["note"] == "D4" && std::fabs(after[0]["cents"].get<double>()) < 8.0,
+               "Flat note is corrected: " + after.dump().substr(0, 300));
+        EXPECT(after[0]["centsSpread"].get<double>() > 8.0, "Vibrato is preserved");
+        EXPECT(after.back()["note"] == "F4" && std::fabs(after.back()["cents"].get<double>()) < 8.0, "In-tune note stays in tune");
+        EXPECT(std::fabs(after[0]["startBeat"].get<double>() - before[0]["startBeat"].get<double>()) < 0.05
+               && std::fabs(after.back()["startBeat"].get<double>() - before.back()["startBeat"].get<double>()) < 0.05,
+               "Note timing is preserved (latency compensated)");
+        std::cout << "    ok: auto tune" << std::endl;
+
+        double firstBeat = before[0]["startBeat"];
+        auto moved = studio.updateClip(clipId, {{"tune", {{"notes", {{{"startBeat", firstBeat + 0.1}, {"note", "E4"}}}}, {"onlyListedNotes", true}}}}, "agent");
+        EXPECT(moved["ok"].get<bool>(), "Listed-note tuning succeeds");
+        auto movedNotes = studio.analyzeAudio("", clipId, -1.0, -1.0)["pitch"]["notes"];
+        EXPECT(movedNotes[0]["note"] == "E4" && std::fabs(movedNotes[0]["cents"].get<double>()) < 10.0 && movedNotes.back()["note"] == "F4",
+               "Listed note moves to E4, others untouched: " + movedNotes.dump().substr(0, 300));
+
+        auto restored = studio.updateClip(clipId, {{"tune", false}}, "agent");
+        EXPECT(restored["ok"].get<bool>() && !restored["clip"]["tuned"].get<bool>()
+               && juce::File(restored["clip"]["sourceFile"].get<std::string>()) == wavFile, "tune:false restores the original");
+        EXPECT(!studio.updateClip(clipId, {{"tune", {{"strength", 2.0}}}}, "agent")["ok"].get<bool>(), "Invalid strength is rejected");
+        std::cout << "  PASS: Offline pitch correction (auto, listed notes, vibrato, timing, restore)" << std::endl;
+    }
+
     tmpDir.deleteRecursively();
     std::cout << "ALL AMARTRACK TRACKTION ENGINE TESTS PASSED!" << std::endl;
     return 0;

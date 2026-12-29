@@ -15,6 +15,7 @@ const std::vector<FieldSpec> kRegion = {
     {"pitchSemitones", "number", "Pitch shift, -24 to +24"},
     {"speedRatio", "number", "Playback speed, 0.25 to 4"},
     {"reverse", "boolean", "Play the region backwards"},
+    {"tune", "tune", "Pitch correction: {scale: key|chromatic, strength 0-1, retuneMs, preserveVibrato, notes: [{startBeat, endBeat?, note|midi}], onlyListedNotes}, or false to restore the original"},
     {"muted", "boolean", "Mute the clip"},
 };
 
@@ -120,6 +121,7 @@ bool matches(const std::string& type, const json& v) {
         return true;
     }
     if (type == "notes" || type == "points") return v.is_array();
+    if (type == "tune") return v.is_object() || v.is_boolean();
     return true;
 }
 
@@ -162,6 +164,7 @@ json schemasJson() {
             if (f.type == "notes") p = {{"type", "array"}, {"items", {{"$ref", "#/note"}}}};
             else if (f.type == "points") p = {{"type", "array"}, {"items", {{"$ref", "#/automationPoint"}}}};
             else if (f.type == "strings") p = {{"type", "array"}, {"items", {{"type", "string"}}}};
+            else if (f.type == "tune") p = {{"type", json::array({"object", "boolean"})}};
             else p = {{"type", f.type}};
             if (!f.description.empty()) p["description"] = f.description;
             props[f.name] = p;

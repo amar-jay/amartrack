@@ -464,7 +464,7 @@ void ApiServer::registerRoutes() {
             }
             json region = json::object();
             for (const char* key : {"offsetSeconds", "sourceStartSeconds", "sourceEndSeconds", "gainDb", "fadeInBeats",
-                                    "fadeOutBeats", "pitchSemitones", "speedRatio", "reverse", "muted"}) {
+                                    "fadeOutBeats", "pitchSemitones", "speedRatio", "reverse", "muted", "tune"}) {
                 if (b.contains(key)) region[key] = b[key];
             }
             return engine_.addAudioClip(tid,

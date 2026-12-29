@@ -224,6 +224,9 @@ private:
     json serializeAutomation(te::AudioTrack& track, bool includeEmpty) const;
     // Applies clip fields (shared by updateClip and region import). Returns an error or "".
     std::string applyClipPatch(te::Clip& clip, const json& patch);
+    // Tuning.cpp: offline pitch correction to a new asset, and its undo.
+    std::string tuneClip(te::WaveAudioClip& clip, const json& options, json& report);
+    std::string untuneClip(te::WaveAudioClip& clip);
     juce::File reversedAsset(const juce::File& source, std::string& error);
     std::vector<float> cachedPeaks(const juce::File& file, double startSeconds, double lengthSeconds, int numBuckets) const;
     mutable std::map<std::string, std::vector<float>> peakCache_;
