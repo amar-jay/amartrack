@@ -27,3 +27,4 @@ sessions/
 .env
 .env.local
 *.tsbuildinfo
+server/skill/

@@ -7,9 +7,10 @@
  * one command: `amartrack <command>`.
  */
 import { execFile, spawn } from 'node:child_process';
-import { existsSync, mkdirSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
 const run = promisify(execFile);
@@ -32,6 +33,10 @@ const STUDIO_HELP = `Studio commands
   down                                   Stop the studio container (sessions stay in the workspace)
   logs [--follow]                        Show studio and engine logs
   doctor [--json]                        Check Node, Docker, the studio, the engine and the CLI connection
+  init [DIR] [--claude] [--codex] [--global]
+                                         Install the Amartrack agent skill into a project: a Claude Code skill
+                                         (.claude/skills/amartrack) and an AGENTS.md section for Codex and others.
+                                         --global installs the Claude skill in ~/.claude/skills instead
 
 Environment
   AMARTRACK_IMAGE (default ${IMAGE}), AMARTRACK_CONTAINER (default ${CONTAINER}),
@@ -227,6 +232,72 @@ async function doctor(args: string[]) {
   if (!ok) process.exitCode = 1;
 }
 
+
+/** Where the skill ships: next to the package (npm install) or in the repo checkout. */
+function skillSource(): { skill: string; manual: string } {
+  const here = dirname(fileURLToPath(import.meta.url)); // .../server/dist/cli
+  const candidates = [
+    { skill: resolve(here, '../../skill'), manual: resolve(here, '../../skill/reference/cli.md') },
+    { skill: resolve(here, '../../../skills/amartrack'), manual: resolve(here, '../../../docs/agent-cli.md') },
+  ];
+  const found = candidates.find((c) => existsSync(join(c.skill, 'SKILL.md')) && existsSync(c.manual));
+  if (!found) throw Object.assign(new Error('The Amartrack skill files were not found next to the CLI.'), { code: 'skill_missing' });
+  return found;
+}
+
+const AGENTS_BEGIN = '<!-- amartrack:begin -->';
+const AGENTS_END = '<!-- amartrack:end -->';
+
+async function init(args: string[]) {
+  const positional = args.find((a) => !a.startsWith('--'));
+  const project = resolve(positional || '.');
+  const wantClaude = args.includes('--claude') || !args.includes('--codex');
+  const wantCodex = args.includes('--codex') || !args.includes('--claude');
+  const { skill, manual } = skillSource();
+  const written: string[] = [];
+
+  const skillDir = args.includes('--global')
+    ? join(homedir(), '.claude', 'skills', 'amartrack')
+    : join(project, '.claude', 'skills', 'amartrack');
+  // Codex reads AGENTS.md; it links into the same reference files, so install them either way.
+  mkdirSync(skillDir, { recursive: true });
+  cpSync(skill, skillDir, { recursive: true });
+  writeFileSync(
+    join(skillDir, 'reference', 'cli.md'),
+    readFileSync(manual, 'utf8').replaceAll('npm run --silent cli -- ', 'amartrack ').replaceAll('npm run --silent cli --', 'amartrack')
+  );
+  if (wantClaude) written.push(join(skillDir, 'SKILL.md'));
+  written.push(join(skillDir, 'reference'));
+
+  if (wantCodex) {
+    const body = readFileSync(join(skill, 'SKILL.md'), 'utf8')
+      .replace(/^---[\s\S]*?---\s*/, '')
+      .replaceAll('](reference/', `](${relativeLink(project, join(skillDir, 'reference'))}/`);
+    const section = `${AGENTS_BEGIN}\n${body.trim()}\n${AGENTS_END}\n`;
+    const agentsPath = join(project, 'AGENTS.md');
+    const existing = existsSync(agentsPath) ? readFileSync(agentsPath, 'utf8') : '';
+    const start = existing.indexOf(AGENTS_BEGIN);
+    const end = existing.indexOf(AGENTS_END);
+    const next =
+      start >= 0 && end > start
+        ? existing.slice(0, start) + section + existing.slice(end + AGENTS_END.length + 1)
+        : `${existing}${existing && !existing.endsWith('\n\n') ? (existing.endsWith('\n') ? '\n' : '\n\n') : ''}${section}`;
+    writeFileSync(agentsPath, next);
+    written.push(agentsPath);
+  }
+
+  out({
+    ok: true,
+    installed: written,
+    next: 'Start Claude Code or Codex in this project and ask it to work on the Amartrack session; it will run "amartrack doctor" and follow the cue loop.',
+  });
+}
+
+function relativeLink(from: string, to: string): string {
+  const rel = to.startsWith(from + '/') ? to.slice(from.length + 1) : to;
+  return rel.split('\\').join('/');
+}
+
 async function main() {
   const [command, ...args] = process.argv.slice(2);
   try {
@@ -239,6 +310,8 @@ async function main() {
         return logs(args);
       case 'doctor':
         return await doctor(args);
+      case 'init':
+        return await init(args);
       default:
         if (!command || command === 'help' || command === '--help' || command === '-h') {
           process.stdout.write(`${STUDIO_HELP}\n`);

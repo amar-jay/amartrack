@@ -29,7 +29,10 @@ npm run install:cli            # builds the server and installs `amartrack` glob
 amartrack up                   # web studio http://127.0.0.1:48090, engine http://127.0.0.1:48080
 amartrack doctor               # checks Node, Docker, studio, engine and the cue inbox
 
-# 3. Work
+# 3. Give your agent the skill (Claude Code skill + AGENTS.md for Codex)
+cd my-music-project && amartrack init
+
+# 4. Work
 amartrack inspect
 amartrack cues
 amartrack run ./idea.mjs
