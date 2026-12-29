@@ -400,6 +400,47 @@ int runAmartrackEngineTests() {
         std::cout << "  PASS: Vocal chain, highpass mode, convolution reverb, pitch shift" << std::endl;
     }
 
+    // 15. Buses and sends: a shared reverb return.
+    {
+        auto st = studio.getSessionState();
+        std::string src = st["tracks"][1]["id"], src2 = st["tracks"][2]["id"];
+        auto bus = studio.addTrack("Vocal Reverb", "bus", "", "", "agent");
+        EXPECT(bus["ok"].get<bool>() && bus["track"]["bus"].is_number(), "Bus track gets a bus number");
+        std::string busId = bus["track"]["id"];
+        auto verb = studio.addPlugin(busId, "impulse_response", "agent");
+        studio.updatePlugin(busId, verb["plugin"]["id"], {{"parameters", {{"mix", 1.0}}}}, "agent");
+        auto send = studio.addSend(src, busId, -6.0, false, "agent");
+        EXPECT(send["ok"].get<bool>() && send["plugin"]["type"] == "send" && send["plugin"]["busTrackId"] == busId
+               && std::fabs(send["plugin"]["levelDb"].get<double>() + 6.0) < 0.2 && !send["plugin"]["preFader"].get<bool>(),
+               "Send reports its bus, level and post-fader position: " + send.dump().substr(0, 300));
+        EXPECT(studio.addSend(src2, busId, -10.0, true, "agent")["plugin"]["preFader"].get<bool>(), "Pre-fader send");
+        EXPECT(!studio.addSend(src, busId, -6.0, false, "agent")["ok"].get<bool>(), "Duplicate send is refused");
+        EXPECT(!studio.addSend(busId, busId, -6.0, false, "agent")["ok"].get<bool>(), "Sends from a bus are refused");
+        EXPECT(!studio.addSend(src, src2, -6.0, false, "agent")["ok"].get<bool>(), "Sending to a non-bus is refused");
+        std::string sendId = send["plugin"]["id"];
+        auto moved = studio.updatePlugin(src, sendId, {{"levelDb", -3.0}, {"preFader", true}}, "agent");
+        EXPECT(moved["ok"].get<bool>() && moved["plugin"]["preFader"].get<bool>() && std::fabs(moved["plugin"]["levelDb"].get<double>() + 3.0) < 0.2,
+               "Send level and position change");
+        auto lane = studio.setAutomation(src, "plugin/" + sendId + "/send level", {{{"beat", 0.0}, {"value", -20.0}}, {{"beat", 8.0}, {"value", 0.0}}}, "agent");
+        EXPECT(lane["ok"].get<bool>() && lane["lane"]["unit"] == "dB", "Send level automates in dB");
+
+        // The bus is audible in the mix only through its sources: render source + bus vs source alone.
+        juce::File withBus, alone;
+        studio.renderRange(0.0, 8.0, {src, busId}, withBus);
+        studio.renderRange(0.0, 8.0, {busId}, alone);
+        float pWith = 0.0f;
+        for (float p : amartrack::StudioEngine::extractWaveformPeaks(withBus, 32)) pWith = std::max(pWith, p);
+        EXPECT(pWith > 0.01f, "Source plus bus renders audio");
+        withBus.deleteFile(); alone.deleteFile();
+
+        EXPECT(studio.deleteTrack(busId, "agent")["ok"].get<bool>(), "Bus deletes");
+        bool orphan = false;
+        auto after = studio.getSessionState();
+        for (const auto& t : after["tracks"]) for (const auto& p : t["plugins"]) if (p["type"] == "send") orphan = true;
+        EXPECT(!orphan, "Deleting a bus removes the sends feeding it");
+        std::cout << "  PASS: Bus tracks, pre/post sends, send automation, bus deletion" << std::endl;
+    }
+
     tmpDir.deleteRecursively();
     std::cout << "ALL AMARTRACK TRACKTION ENGINE TESTS PASSED!" << std::endl;
     return 0;

@@ -615,6 +615,18 @@ void ApiServer::registerRoutes() {
     });
 
     // Audio Rendering, A/B Audition, Note Preview & Master WAV Export
+    // Sends to bus tracks
+    server_->Post(R"(/api/tracks/([^/]+)/sends)", [this](const httplib::Request& req, httplib::Response& res) {
+        std::string tid = req.matches[1];
+        auto b = parseBody(req);
+        validateRequest("addSend", b);
+        if (!b.contains("busTrackId")) throw InvalidRequest("addSend requires busTrackId");
+        sendResult(res, guardedWrite(writeGuard(req, b), [this, tid, b] {
+            return engine_.addSend(tid, b.value("busTrackId", ""), b.value("levelDb", -12.0), b.value("preFader", false),
+                                   b.value("actor", "musician"));
+        }));
+    });
+
     // Automation
     server_->Get(R"(/api/tracks/([^/]+)/automation)", [this](const httplib::Request& req, httplib::Response& res) {
         std::string tid = req.matches[1];

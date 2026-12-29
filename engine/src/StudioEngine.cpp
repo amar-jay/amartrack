@@ -255,6 +255,7 @@ json StudioEngine::serializePlugin(te::Plugin& plugin) const {
     else if (ptype == te::PhaserPlugin::xmlTypeName) friendlyType = "phaser";
     else if (ptype == te::PitchShiftPlugin::xmlTypeName) friendlyType = "pitchshift";
     else if (ptype == te::ImpulseResponsePlugin::xmlTypeName) friendlyType = "impulse_response";
+    else if (ptype == te::AuxSendPlugin::xmlTypeName) friendlyType = "send";
 
     json params = json::array();
     auto autoParams = plugin.getAutomatableParameters();
@@ -297,6 +298,21 @@ json StudioEngine::serializePlugin(te::Plugin& plugin) const {
     };
     if (auto* lp = dynamic_cast<te::LowPassPlugin*>(&plugin)) out["mode"] = lp->isLowPass() ? "lowpass" : "highpass";
     if (auto* ir = dynamic_cast<te::ImpulseResponsePlugin*>(&plugin)) out["impulseResponse"] = ir->name.get().toStdString();
+    if (auto* send = dynamic_cast<te::AuxSendPlugin*>(&plugin)) {
+        auto* busTrack = busTrackFor(send->getBusNumber());
+        out["busTrackId"] = busTrack ? json(ensureTrackId(*busTrack)) : json(nullptr);
+        out["bus"] = send->getBusNumber();
+        out["levelDb"] = std::round(send->getGainDb() * 10.0) / 10.0;
+        // Pre-fader when the send comes before the track's volume plugin.
+        bool pre = true;
+        if (auto* owner = plugin.getOwnerTrack()) {
+            for (auto* p : owner->pluginList.getPlugins()) {
+                if (p == &plugin) break;
+                if (dynamic_cast<te::VolumeAndPanPlugin*>(p)) { pre = false; break; }
+            }
+        }
+        out["preFader"] = pre;
+    }
     return out;
 }
 
@@ -385,7 +401,8 @@ json StudioEngine::serializeTrack(te::AudioTrack& track, int index) const {
         if (!p) continue;
         // Skip internal Volume/LevelMeter from user FX rack list (controlled via channel strip fader/pan)
         if (dynamic_cast<te::VolumeAndPanPlugin*>(p) != nullptr ||
-            dynamic_cast<te::LevelMeterPlugin*>(p) != nullptr) {
+            dynamic_cast<te::LevelMeterPlugin*>(p) != nullptr ||
+            dynamic_cast<te::AuxReturnPlugin*>(p) != nullptr) {
             continue;
         }
         pluginsArr.push_back(serializePlugin(*p));
@@ -411,8 +428,67 @@ json StudioEngine::serializeTrack(te::AudioTrack& track, int index) const {
         {"instrumentPreset", preset},
         {"plugins", pluginsArr},
         {"clips", clipsArr},
-        {"automation", serializeAutomation(track, false)}
+        {"automation", serializeAutomation(track, false)},
+        {"bus", busNumberOf(track) >= 0 ? json(busNumberOf(track)) : json(nullptr)}
     };
+}
+
+// =============================================================================
+// Buses (aux return tracks) and sends
+// =============================================================================
+
+int StudioEngine::busNumberOf(te::AudioTrack& track) const {
+    for (auto* p : track.pluginList.getPlugins()) {
+        if (auto* ret = dynamic_cast<te::AuxReturnPlugin*>(p)) return ret->busNumber.get();
+    }
+    return -1;
+}
+
+te::AudioTrack* StudioEngine::busTrackFor(int bus) const {
+    for (auto* t : te::getAudioTracks(*edit_)) if (busNumberOf(*t) == bus) return t;
+    return nullptr;
+}
+
+json StudioEngine::addSend(const std::string& trackId, const std::string& busTrackId, double levelDb, bool preFader,
+                           const std::string& actor) {
+    auto* track = findTrackById(trackId);
+    auto* bus = findTrackById(busTrackId);
+    if (!track) return {{"ok", false}, {"error", "Track not found: " + trackId}};
+    if (!bus) return {{"ok", false}, {"error", "Bus track not found: " + busTrackId}};
+    int busNumber = busNumberOf(*bus);
+    if (busNumber < 0) return {{"ok", false}, {"code", "invalid_argument"}, {"error", busTrackId + " is not a bus track (create one with addTrack type \"bus\")"}};
+    if (busNumberOf(*track) >= 0) return {{"ok", false}, {"code", "invalid_argument"}, {"error", "Sends from bus tracks are not supported"}};
+    for (auto* p : track->pluginList.getPlugins()) {
+        if (auto* s = dynamic_cast<te::AuxSendPlugin*>(p); s && s->getBusNumber() == busNumber) {
+            return {{"ok", false}, {"code", "invalid_argument"},
+                    {"error", "Track already sends to that bus (plugin " + ensurePluginId(*p) + "); change it with updatePlugin"}};
+        }
+    }
+
+    auto beforeState = getSessionState();
+    auto beforeXml = exportEditXml();
+    auto beforeMeta = meta_.toJson();
+
+    auto plugin = edit_->getPluginCache().createNewPlugin(te::AuxSendPlugin::xmlTypeName, {});
+    auto* send = dynamic_cast<te::AuxSendPlugin*>(plugin.get());
+    if (!send) return {{"ok", false}, {"error", "Could not create a send"}};
+    send->busNumber = busNumber;
+    send->setGainDb(static_cast<float>(clampVal(levelDb, -60.0, 6.0)));
+    track->pluginList.insertPlugin(plugin, sendInsertIndex(*track, preFader), nullptr);
+    ensurePluginId(*plugin);
+
+    finalizeMutation(actor, "Send \"" + track->getName().toStdString() + "\" to \"" + bus->getName().toStdString() + "\"",
+                     beforeState, beforeXml, beforeMeta, true);
+    return {{"ok", true}, {"plugin", serializePlugin(*plugin)}, {"session", getSessionState()}};
+}
+
+int StudioEngine::sendInsertIndex(te::AudioTrack& track, bool preFader) const {
+    // Pre-fader: just before the volume plugin. Post-fader: just after it (before the meter).
+    auto plugins = track.pluginList.getPlugins();
+    for (int i = 0; i < plugins.size(); ++i) {
+        if (dynamic_cast<te::VolumeAndPanPlugin*>(plugins[i].get())) return preFader ? i : i + 1;
+    }
+    return plugins.size();
 }
 
 // =============================================================================
@@ -431,6 +507,11 @@ std::vector<StudioEngine::AutomationTarget> StudioEngine::automationTargets(te::
         for (auto* param : p->getAutomatableParameters()) {
             if (!param) continue;
             auto range = param->getValueRange();
+            if (dynamic_cast<te::AuxSendPlugin*>(p)) {
+                out.push_back({"plugin/" + pid + "/" + param->paramID.toStdString(),
+                               p->getName().toStdString() + " level", "dB", -60.0, 6.0, param, true});
+                continue;
+            }
             out.push_back({"plugin/" + pid + "/" + param->paramID.toStdString(),
                            p->getName().toStdString() + " " + param->getParameterName().toStdString(),
                            "parameter value", range.getStart(), range.getEnd(), param});
@@ -440,12 +521,12 @@ std::vector<StudioEngine::AutomationTarget> StudioEngine::automationTargets(te::
 }
 
 double StudioEngine::automationToUser(const AutomationTarget& t, float raw) const {
-    return t.id == "volume" ? te::volumeFaderPositionToDB(raw) : raw;
+    return (t.id == "volume" || t.faderDb) ? te::volumeFaderPositionToDB(raw) : raw;
 }
 
 float StudioEngine::automationFromUser(const AutomationTarget& t, double value) const {
     double v = clampVal(value, t.min, t.max);
-    return t.id == "volume" ? te::decibelsToVolumeFaderPosition(static_cast<float>(v)) : static_cast<float>(v);
+    return (t.id == "volume" || t.faderDb) ? te::decibelsToVolumeFaderPosition(static_cast<float>(v)) : static_cast<float>(v);
 }
 
 json StudioEngine::serializeAutomation(te::AudioTrack& track, bool includeEmpty) const {
@@ -1558,6 +1639,23 @@ json StudioEngine::addTrack(const std::string& name, const std::string& type,
     track->state.setProperty(kAmarPreset, juce::String(effPreset), nullptr);
     track->state.setProperty(kAmarArmed, false, nullptr);
 
+    if (effType == "bus") {
+        std::set<int> used;
+        for (auto* t : te::getAudioTracks(*edit_)) if (t != track.get() && busNumberOf(*t) >= 0) used.insert(busNumberOf(*t));
+        int bus = 0;
+        while (used.count(bus)) ++bus;
+        if (bus >= 32) {
+            edit_->deleteTrack(track.get());
+            return {{"ok", false}, {"code", "invalid_argument"}, {"error", "All 32 buses are in use"}};
+        }
+        auto plugin = edit_->getPluginCache().createNewPlugin(te::AuxReturnPlugin::xmlTypeName, {});
+        if (auto* ret = dynamic_cast<te::AuxReturnPlugin*>(plugin.get())) {
+            ret->busNumber = bus;
+            track->pluginList.insertPlugin(plugin, 0, nullptr);
+            edit_->setAuxBusName(bus, track->getName());
+        }
+    }
+
     // Attach real Tracktion Engine instrument plugin
     if (effType == "drums" || effPreset.rfind("drum_kit", 0) == 0) {
         auto plugin = edit_->getPluginCache().createNewPlugin(te::SamplerPlugin::xmlTypeName, {});
@@ -1690,6 +1788,15 @@ json StudioEngine::deleteTrack(const std::string& trackId, const std::string& ac
     auto beforeMeta = meta_.toJson();
     std::string tname = track->getName().toStdString();
 
+    int bus = busNumberOf(*track);
+    if (bus >= 0) {
+        // Sends feeding a deleted bus would point at nothing: remove them too.
+        for (auto* t : te::getAudioTracks(*edit_)) {
+            for (auto* p : t->pluginList.getPlugins()) {
+                if (auto* s = dynamic_cast<te::AuxSendPlugin*>(p); s && s->getBusNumber() == bus) p->deleteFromParent();
+            }
+        }
+    }
     edit_->deleteTrack(track);
     finalizeMutation(actor, "Delete track \"" + tname + "\"", beforeState, beforeXml, beforeMeta, true);
     return {{"ok", true}, {"session", getSessionState()}};
@@ -2450,6 +2557,16 @@ json StudioEngine::updatePlugin(const std::string& trackId, const std::string& p
                     {"error", "mode applies to lowpass/highpass filters and must be lowpass or highpass"}};
         }
         lp->mode = juce::String(mode);
+    }
+    if (patch.contains("levelDb") || patch.contains("preFader")) {
+        auto* send = dynamic_cast<te::AuxSendPlugin*>(plugin);
+        if (!send) return {{"ok", false}, {"code", "invalid_argument"}, {"error", "levelDb and preFader apply to sends"}};
+        if (patch.contains("levelDb")) send->setGainDb(static_cast<float>(clampVal(patch["levelDb"].get<double>(), -60.0, 6.0)));
+        if (patch.contains("preFader")) {
+            te::Plugin::Ptr keep(plugin);
+            plugin->removeFromParent();
+            track->pluginList.insertPlugin(keep, sendInsertIndex(*track, patch["preFader"].get<bool>()), nullptr);
+        }
     }
     if (patch.contains("impulseResponse")) {
         auto* ir = dynamic_cast<te::ImpulseResponsePlugin*>(plugin);

@@ -24,6 +24,7 @@ const operations = {
   updatePlugin: ['trackId:string', 'pluginId:string', 'patch:object'],
   removePlugin: ['trackId:string', 'pluginId:string', 'actor:string?'],
   addMarker: ['name:string', 'beat:number', 'color:string?', 'actor:string?'],
+  addSend: ['trackId:string', 'busTrackId:string', 'options:object?', 'actor:string?'],
   getAutomation: ['trackId:string'],
   setAutomation: ['trackId:string', 'lane:object', 'actor:string?'],
   bounce: ['options:object?', 'actor:string?'],

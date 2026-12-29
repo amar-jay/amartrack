@@ -150,6 +150,11 @@ public:
     // bundle with relative paths and a manifest; verifies the result; optional zip.
     json collectProject(const std::string& directory, bool zip);
 
+    // Buses: addTrack(type "bus") creates a return track on the next free aux bus.
+    // addSend puts an aux send on a track (post-fader by default) feeding that bus.
+    json addSend(const std::string& trackId, const std::string& busTrackId, double levelDb, bool preFader,
+                 const std::string& actor = "musician");
+
     // Plugins & FX
     json addPlugin(const std::string& trackId, const std::string& pluginType,
                    const std::string& actor = "musician");
@@ -195,6 +200,9 @@ public:
 
 private:
     json buildTemplate(const std::string& templateName);
+    int busNumberOf(te::AudioTrack& track) const;
+    te::AudioTrack* busTrackFor(int bus) const;
+    int sendInsertIndex(te::AudioTrack& track, bool preFader) const;
     juce::File generatedImpulse(const std::string& name, std::string& error) const;
     std::string loadImpulse(te::ImpulseResponsePlugin& ir, const std::string& nameOrPath);
     json addVocalChain(te::AudioTrack& track);
@@ -204,6 +212,7 @@ private:
         std::string id, name, unit;
         double min = 0.0, max = 1.0;
         te::AutomatableParameter* param = nullptr;
+        bool faderDb = false;  // raw value is a fader position; user value is dB
     };
     std::vector<AutomationTarget> automationTargets(te::AudioTrack& track) const;
     double automationToUser(const AutomationTarget& t, float raw) const;

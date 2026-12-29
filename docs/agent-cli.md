@@ -71,6 +71,25 @@ npm run --silent cli -- call updatePlugin '["VOX_ID","REVERB_ID",{"impulseRespon
 - `impulse_response` is a convolution reverb. It starts with the generated `room` impulse; `{"impulseResponse": "room" | "plate" | "hall"}` swaps in another generated impulse, or pass an absolute engine path to a WAV impulse. The impulse is stored inside the session. Parameters: `mix` (0 dry … 1 wet), `gain`, low/high cut and filter Q.
 - Compressor parameters use Tracktion's units: `threshold` is linear gain (0.01..1; -18 dB ≈ 0.126) and `ratio` is `1 - 1/ratio` (3:1 = 0.667); read `label` for the human-readable value.
 
+### Buses and sends
+
+A bus is a return track that several tracks feed through sends. Use one for a shared vocal reverb or delay, so a lead and its doubles sit in the same space.
+
+```sh
+npm run --silent cli -- call addTrack '[{"name":"Vocal Reverb","type":"bus"}]'                   # -> track.id, track.bus
+npm run --silent cli -- call addPlugin '["BUS_ID","impulse_response"]'
+npm run --silent cli -- call updatePlugin '["BUS_ID","REVERB_ID",{"impulseResponse":"plate","parameters":{"mix":1}}]'
+npm run --silent cli -- call addSend '["LEAD_ID","BUS_ID",{"levelDb":-8}]'
+npm run --silent cli -- call addSend '["DOUBLE_ID","BUS_ID",{"levelDb":-12,"preFader":true}]'
+npm run --silent cli -- call updatePlugin '["LEAD_ID","SEND_ID",{"levelDb":-4}]'
+npm run --silent cli -- call setAutomation '["LEAD_ID",{"target":"plugin/SEND_ID/send level","points":[{"beat":60,"value":-30},{"beat":64,"value":0}]}]'
+```
+
+- `addTrack` with `type: "bus"` creates the return (up to 32 buses); tracks report `bus` (the bus number, or null). Put effects on the bus at 100% wet (`mix: 1` on `impulse_response`, `wet level` 1 / `dry level` 0 on `reverb`).
+- `addSend(trackId, busTrackId, {levelDb = -12, preFader = false})` adds a send, listed in the track's `plugins` as `type: "send"` with `busTrackId`, `levelDb` and `preFader`. Post-fader sends follow the track's volume; pre-fader sends don't. A track sends to a bus once; sends from bus tracks are not supported (no feedback loops).
+- Change a send with `updatePlugin` (`levelDb`, `preFader`), automate `plugin/<sendId>/send level` in dB (a "throw": push the send up on one word), remove it with `removePlugin`. Deleting a bus removes the sends that fed it.
+- The full mix includes buses. A `--track` render includes only the listed tracks, so to hear a track with its reverb, list both: `render out.wav --track LEAD_ID,BUS_ID`. A bus rendered alone is silent.
+
 ### Audio regions
 
 An audio clip plays a region of its source file: `offsetSeconds` (alias `sourceStartSeconds`) is the source position at the clip's left edge, and `sourceEndSeconds` is where the region ends. `addAudioClip` accepts the region with the clip, so a chop is created in one step with no intermediate wrong region:

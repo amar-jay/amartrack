@@ -281,6 +281,15 @@ export class Amartrack extends EngineClient {
     return this.downloadWav(`/api/audio/transactions/${routePart(transactionId)}/${version}?scope=${scope}`, filePath);
   }
 
+  /**
+   * Send a track to a bus track (created with addTrack type "bus"). Post-fader by default.
+   * The send appears in the track's plugins as type "send"; change it with updatePlugin
+   * ({levelDb, preFader}) and automate plugin/<sendId>/send level in dB.
+   */
+  addSend(trackId: string, busTrackId: string, options: { levelDb?: number; preFader?: boolean } = {}, actor = 'agent') {
+    return this.send<SessionResult & { plugin: Record<string, unknown> }>(`/api/tracks/${routePart(trackId)}/sends`, 'POST', { busTrackId, ...options, actor });
+  }
+
   /** Automation lanes and every automatable target on a track (volume, pan, plugin parameters). */
   getAutomation(trackId: string) {
     return this.send<{ ok: boolean; trackId: string; lanes: AutomationLane[] }>(`/api/tracks/${routePart(trackId)}/automation`);
