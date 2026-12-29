@@ -24,6 +24,8 @@ export class EngineClient {
   expectedRevision: number | undefined;
   /** When true, writes are simulated by the engine and the session is left unchanged. */
   dryRun = false;
+  /** Opt-in compact write responses: {ok, revision, …result} without the full session. */
+  compact = false;
 
   constructor(public readonly baseUrl = process.env.AMARTRACK_ENGINE_URL || 'http://127.0.0.1:48080') {}
 
@@ -32,6 +34,7 @@ export class EngineClient {
     if (this.transactionToken) headers['X-Amartrack-Transaction'] = this.transactionToken;
     if (this.expectedRevision !== undefined) headers['X-Amartrack-Expected-Revision'] = String(this.expectedRevision);
     if (this.dryRun) headers['X-Amartrack-Dry-Run'] = 'true';
+    if (this.compact) headers['X-Amartrack-Compact'] = '1';
     return headers;
   }
 

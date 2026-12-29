@@ -4,7 +4,7 @@ import { resolve } from 'node:path';
 import { EngineClient } from '../engineClient.js';
 import { analyzeWav } from './audio.js';
 import { CueClient, cueBrief, type Cue } from './cues.js';
-import type { SessionState } from '../types.js';
+import type { AutomationLane, AutomationPoint, SessionState } from '../types.js';
 
 export interface BeatRange {
   startBeat?: number;
@@ -271,9 +271,37 @@ export class Amartrack extends EngineClient {
     return { revision: session.revision, stems };
   }
 
-  renderTransactionWav(filePath: string, transactionId: string, version: 'before' | 'after') {
+  /**
+   * Download a transaction's before/after audio. scope "song" (default) starts at beat 0;
+   * "passage" covers transaction.audition.startBeat..endBeat only.
+   */
+  renderTransactionWav(filePath: string, transactionId: string, version: 'before' | 'after', scope: 'song' | 'passage' = 'song') {
     if (version !== 'before' && version !== 'after') throw new Error('Version must be before or after');
-    return this.downloadWav(`/api/audio/transactions/${routePart(transactionId)}/${version}`, filePath);
+    if (scope !== 'song' && scope !== 'passage') throw new Error('Scope must be song or passage');
+    return this.downloadWav(`/api/audio/transactions/${routePart(transactionId)}/${version}?scope=${scope}`, filePath);
+  }
+
+  /** Automation lanes and every automatable target on a track (volume, pan, plugin parameters). */
+  getAutomation(trackId: string) {
+    return this.send<{ ok: boolean; trackId: string; lanes: AutomationLane[] }>(`/api/tracks/${routePart(trackId)}/automation`);
+  }
+
+  /** Replace one automation lane. target: volume | pan | plugin/<pluginId>/<paramId>; [] clears it. */
+  setAutomation(trackId: string, lane: { target: string; points: AutomationPoint[] }, actor = 'agent') {
+    return this.send<SessionResult & { lane: AutomationLane }>(`/api/tracks/${routePart(trackId)}/automation`, 'PUT', { ...lane, actor });
+  }
+
+  /** Render a range to a new WAV asset with provenance; with targetTrackId, also place it (an edit). */
+  bounce(options: { startBeat?: number; endBeat?: number; trackIds?: string[]; name?: string; targetTrackId?: string; placeAtBeat?: number } = {}, actor = 'agent') {
+    validateBeatRange(options);
+    return this.send<{ ok: boolean; file: string; provenance: Record<string, unknown>; clip?: unknown; session?: SessionState }>(
+      '/api/audio/bounce', 'POST', { ...options, actor });
+  }
+
+  /** Copy the session and every referenced media file into a portable bundle (engine-side paths). */
+  collectProject(options: { directory?: string; zip?: boolean } = {}) {
+    return this.send<{ ok: boolean; complete: boolean; directory: string; edit: string; assets: number; missing: string[]; unresolved: string[]; zip?: string; zipError?: string }>(
+      '/api/session/collect', 'POST', options);
   }
 
   private async downloadWav(path: string, filePath: string, windowSeconds = 1) {

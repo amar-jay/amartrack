@@ -63,12 +63,47 @@ npm run --silent cli -- call addAudioClip '["TRACK_ID",{"name":"Chop 3","sourceF
 
 With `lengthBeats` omitted, the clip length follows the region (and `speedRatio`). An offset or end past the source length is an error. `duplicateClip` copies the complete clip (region, gain, fades, pitch, speed, mute, MIDI content offset and notes) with fresh IDs. `updateClip` with `{"reverse": true}` plays the region backwards. It writes a reversed copy of the source to `assets/audio/reversed/` (the original is never modified), records it as `reversedFrom`, and remaps the offset so the same passage is heard backwards; `{"reverse": false}` restores the original. Each audio clip reports `sourceDurationSeconds`, `sourceEndSeconds` and `peaks` for the region it actually plays.
 
+### Automation
+
+Volume, pan and every plugin parameter can follow a curve over the arrangement. `automation TRACK_ID` lists the targets on a track with their units, ranges, current value and points:
+
+```sh
+npm run --silent cli -- automation TRACK_ID
+npm run --silent cli -- call setAutomation '["TRACK_ID",{"target":"volume","points":[{"beat":0,"value":-24},{"beat":16,"value":-6,"curve":0.4}]}]'
+npm run --silent cli -- call setAutomation '["TRACK_ID",{"target":"plugin/PLUGIN_ID/PARAM_ID","points":[{"beat":32,"value":0.2},{"beat":48,"value":0.9}]}]'
+npm run --silent cli -- call setAutomation '["TRACK_ID",{"target":"pan","points":[]}]'     # clear the lane
+```
+
+| `target` | `value` unit |
+| --- | --- |
+| `volume` | dB, -60 to +6 |
+| `pan` | -1 (left) to 1 (right) |
+| `plugin/<pluginId>/<paramId>` | the parameter's own `min`..`max` (from `automation`, or the plugin's `parameters`) |
+
+`points` are `{beat, value, curve}` in absolute beats; `curve` (-1..1, default 0 = linear) shapes the segment toward the next point. `setAutomation` replaces the whole lane, sorts the points by beat, and rejects values outside the range. While a lane has points, it overrides the static setting (`updateTrack` `volumeDb`/`pan`, or `updatePlugin` `parameters`). Tracks list their non-empty lanes in `automation`, renders include them, and review cards report them. SDK: `studio.getAutomation(trackId)`, `studio.setAutomation(trackId, { target, points })`.
+
+### Bounce and collect
+
+`bounce` renders a range (the mix, or `trackIds`) to a new WAV in `assets/audio/bounces/`, with a provenance sidecar (`.json`: session, revision, range, tracks, tempo). With `targetTrackId` it also places the bounce as a clip at `placeAtBeat` (default `startBeat`); that part is an edit and goes into the review history. The sources are never changed. Use it to print a passage before resampling (chop, reverse, pitch) the result.
+
+```sh
+npm run --silent cli -- call bounce '[{"startBeat":32,"endBeat":40,"trackIds":["KEYS_ID"],"name":"Keys print","targetTrackId":"SAMPLER_TRACK_ID","placeAtBeat":64}]'
+npm run --silent cli -- collect --zip
+npm run --silent cli -- collect /app/.amartrack/exports/my-song-bundle
+```
+
+`collect` copies the edit and every referenced media file into a bundle (default `exports/<name>-<time>/` in the workspace): `media/<hash>-<file>` with relative paths in the edit, plus `manifest.json` (asset paths, original paths, SHA-256, sizes). It then checks that every reference resolves inside the bundle. `ok` means the bundle was written; `complete` is false if a referenced file was `missing` (it is listed). `--zip` also writes `<directory>.zip`. Paths are engine-side. `save` to a different directory now rewrites relative media references so the saved edit still finds its audio.
+
 ### Beat coordinates
 
 - Arrangement coordinates use zero-based absolute quarter-note beats. `--start`, `--end`, clip `startBeat`, `splitBeat`, and `targetStartBeat` use this coordinate system. Fractional beats are valid. At 4/4, bar 1 starts at beat 0 and bar 2 at beat 4.
 - MIDI `startBeat` is the position in the clip’s source sequence and is the coordinate used by note mutations. For `notes`, `clipStartBeat` is the note’s position relative to the displayed clip’s left edge. It equals the sequence `startBeat` minus the MIDI clip’s `contentOffsetBeats` and can be negative after a trim. `timelineStartBeat` adds the arrangement position of the clip. `timelineEndBeat` adds the note’s duration. Positions are based on the engine’s serialized beat precision. Older engines without `contentOffsetBeats` are treated as having zero offset.
 - Inspection ranges are half-open, `[start, end)`. Begin defaults to 0 and an omitted end is unbounded. `tracks` with a beat range shows matching clips and drops tracks without matches unless their ID is explicitly requested. `clips` keeps complete clip objects. `notes` selects source notes whose note intervals overlap both the visible clip and the requested range. Their returned coordinates retain the original note boundaries. With no range, all source notes are returned, including source notes hidden by the clip boundaries. The CLI reports source notes once, without expanding playback loop repetitions.
 - `render` uses absolute arrangement beats. With `--end` omitted, the engine uses the session end. An empty range or an unknown track ID is an error.
+
+### Compact responses
+
+Writes return the full session by default. Add `--compact` to `call` (SDK: `studio.compact = true`, HTTP: `?compact=1` or `X-Amartrack-Compact: 1`) to get `{ok, revision, …}` plus the operation's own result (`clip`, `track`, `lane`, `transaction`…) without `session` and `history`. Long scripts building many clips should use it, and read state explicitly with `tracks`, `clips` or `notes` when needed.
 
 ## Run a JavaScript edit
 
@@ -126,7 +161,28 @@ npm run --silent cli -- save /absolute/engine/path/session.tracktionedit
 npm run --silent cli -- load /absolute/engine/path/session.tracktionedit
 ```
 
-Use `hasBeforeAudio` and `hasAfterAudio` from `history` to check which transaction WAVs are cached. Choose `accept` to keep a change or `revert` to restore its before state. Revert requires the transaction’s after revision to still be current. The browser can review the same history. Render destinations are local to the CLI. Save and load paths are absolute paths on the engine host. `save` with no path uses the engine’s sessions directory. Loading replaces the open session and clears its in-memory review and undo history; it is refused when the open session is unsaved (see above).
+Each grouped transaction has an `audition` describing its A/B:
+
+```json
+"audition": {
+  "scope": "passage",
+  "startBeat": 4, "endBeat": 20,
+  "changedStartBeat": 9, "changedEndBeat": 10,
+  "songEndBeat": 32,
+  "before": { "startSeconds": 2.727, "endSeconds": 13.636 },
+  "after":  { "startSeconds": 2.727, "endSeconds": 13.636 },
+  "passageAvailable": true
+}
+```
+
+On commit the engine renders only the bars that changed, with one bar of lead-in and two after (for tails), aligned to bar lines, so committing a small edit costs a few seconds of audio rather than two full songs. The passage covers changed notes when only notes changed, or the changed clips otherwise. `scope` is `song` when the change is track-wide (level, pan, mute, plugins, automation), changes tempo or meter, or spans most of the song (`reason` says which); it is `none` when nothing audible changed (markers, names). Fetch the audio with `--scope`:
+
+```sh
+npm run --silent cli -- render ./b-passage.wav --transaction TX --version after --scope passage   # starts at audition.startBeat
+npm run --silent cli -- render ./b-song.wav --transaction TX --version after                      # full song from beat 0 (default)
+```
+
+Passage WAVs start at `startBeat` (`before.startSeconds`/`after.startSeconds` in each version's own time). Full-song WAVs start at beat 0 and run to `songEndBeat` in both versions, so they align; they're rendered on first request and then cached. `hasBeforeAudio`/`hasAfterAudio` mean the version can be fetched. Choose `accept` to keep a change or `revert` to restore its before state. Revert requires the transaction’s after revision to still be current. The browser can review the same history. Render destinations are local to the CLI. Save and load paths are absolute paths on the engine host. `save` with no path uses the engine’s sessions directory. Loading replaces the open session and clears its in-memory review and undo history; it is refused when the open session is unsaved (see above).
 
 ## Cues from the musician
 

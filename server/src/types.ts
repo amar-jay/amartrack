@@ -66,6 +66,8 @@ export interface Track {
   instrumentPreset: string;
   plugins: PluginInfo[];
   clips: Clip[];
+  /** Automation lanes that have points. */
+  automation?: AutomationLane[];
 }
 
 export interface Marker {
@@ -173,6 +175,8 @@ export interface TransactionRecord {
   diff: SessionDiff;
   hasBeforeAudio: boolean;
   hasAfterAudio: boolean;
+  /** Passage-scoped A/B description (null for single edits). */
+  audition?: TransactionAudition | null;
 }
 
 export interface AgentToolCallLog {
@@ -196,4 +200,39 @@ export interface ProviderConfig {
   apiKey?: string;
   model?: string;
   baseUrl?: string;
+}
+
+export interface TransactionAudition {
+  scope: 'passage' | 'song' | 'none';
+  /** Rendered range in absolute beats (bar-aligned). Passage WAVs start at startBeat. */
+  startBeat: number;
+  endBeat: number;
+  /** End of the longer version; full-song WAVs cover 0..songEndBeat. */
+  songEndBeat: number;
+  changedStartBeat?: number;
+  changedEndBeat?: number;
+  before: { startSeconds: number; endSeconds: number };
+  after: { startSeconds: number; endSeconds: number };
+  passageAvailable: boolean;
+  reason?: string;
+  beforeError?: string;
+  afterError?: string;
+}
+
+export interface AutomationPoint {
+  beat: number;
+  value: number;
+  /** -1..1 segment shape toward the next point; 0 is linear. */
+  curve?: number;
+}
+
+export interface AutomationLane {
+  target: string;
+  name: string;
+  unit: string;
+  min: number;
+  max: number;
+  points: AutomationPoint[];
+  /** Current (static) value; present when listing targets. */
+  value?: number;
 }

@@ -24,6 +24,15 @@ std::vector<FieldSpec> join(std::vector<FieldSpec> a, const std::vector<FieldSpe
 }
 } // namespace
 
+const std::vector<FieldSpec>& automationPointSchema() {
+    static const std::vector<FieldSpec> s = {
+        {"beat", "number", "Absolute arrangement beat"},
+        {"value", "number", "dB for volume, -1..1 for pan, the parameter range for plugin targets"},
+        {"curve", "number", "-1..1 shape of the segment to the next point; 0 is linear"},
+    };
+    return s;
+}
+
 const std::vector<FieldSpec>& noteSchema() {
     static const std::vector<FieldSpec> s = {
         {"id", "string", "Existing note ID (ignored when adding)"},
@@ -73,6 +82,15 @@ const std::map<std::string, std::vector<FieldSpec>>& requestSchemas() {
         {"addPlugin", {{"type", "string", "reverb | delay | eq | compressor | chorus | phaser | lowpass | …"}}},
         {"updatePlugin", {{"enabled", "boolean", ""}, {"parameters", "object", "Parameter ID → value; IDs are in the plugin's serialized parameters"}}},
         {"addMarker", {{"name", "string", ""}, {"beat", "number", ""}, {"color", "string", ""}}},
+        {"setAutomation", {{"target", "string", "volume | pan | plugin/<pluginId>/<paramId> (see getAutomation)"},
+                           {"points", "points", "Replaces the lane; [] clears it"}}},
+        {"bounce", {{"startBeat", "number", "Default 0"}, {"endBeat", "number", "Default: session end"},
+                    {"trackIds", "strings", "Only these tracks (default: the mix, honouring mute/solo)"},
+                    {"name", "string", "Asset and clip name"},
+                    {"targetTrackId", "string", "Also place the bounce on this track (an edit)"},
+                    {"placeAtBeat", "number", "Where to place it; default startBeat"}}},
+        {"collectProject", {{"directory", "string", "Empty engine directory; default exports/<name>-<time>"},
+                            {"zip", "boolean", "Also write <directory>.zip"}}},
         {"undo", {}},
         {"redo", {}},
         {"revertTransaction", {}},
@@ -92,7 +110,7 @@ bool matches(const std::string& type, const json& v) {
         for (const auto& item : v) if (!item.is_string()) return false;
         return true;
     }
-    if (type == "notes") return v.is_array();
+    if (type == "notes" || type == "points") return v.is_array();
     return true;
 }
 
@@ -111,9 +129,10 @@ void check(const std::string& where, const std::vector<FieldSpec>& fields, const
         if (!matches(spec->type, value)) {
             throw InvalidRequest("Field \"" + key + "\" for " + where + " must be " + spec->type + ", got " + value.type_name());
         }
-        if (spec->type == "notes") {
+        if (spec->type == "notes" || spec->type == "points") {
+            const auto& itemSchema = spec->type == "notes" ? noteSchema() : automationPointSchema();
             for (size_t i = 0; i < value.size(); ++i) {
-                check(where + " notes[" + std::to_string(i) + "]", noteSchema(), value[i]);
+                check(where + " " + key + "[" + std::to_string(i) + "]", itemSchema, value[i]);
             }
         }
     }
@@ -132,6 +151,7 @@ json schemasJson() {
         for (const auto& f : fields) {
             json p;
             if (f.type == "notes") p = {{"type", "array"}, {"items", {{"$ref", "#/note"}}}};
+            else if (f.type == "points") p = {{"type", "array"}, {"items", {{"$ref", "#/automationPoint"}}}};
             else if (f.type == "strings") p = {{"type", "array"}, {"items", {{"type", "string"}}}};
             else p = {{"type", f.type}};
             if (!f.description.empty()) p["description"] = f.description;
@@ -142,6 +162,23 @@ json schemasJson() {
     json out = json::object();
     for (const auto& [name, fields] : requestSchemas()) out[name] = fieldsJson(fields);
     out["note"] = fieldsJson(noteSchema());
+    out["automationPoint"] = fieldsJson(automationPointSchema());
+    out["responses"] = {
+        {"compact", "With ?compact=1 or X-Amartrack-Compact: 1, writes return {ok, revision, status, …result fields} "
+                    "without the full session and history. Default responses include the full session."},
+        {"transaction.audition", {
+            {"scope", "passage | song | none"},
+            {"startBeat", "Rendered range start (absolute beat, bar-aligned)"},
+            {"endBeat", "Rendered range end"},
+            {"songEndBeat", "End of the longer version; full-song renders cover 0..songEndBeat"},
+            {"changedStartBeat", "First changed beat (passage scope)"},
+            {"changedEndBeat", "Last changed beat (passage scope)"},
+            {"before", "{startSeconds, endSeconds} of the range in the before version"},
+            {"after", "{startSeconds, endSeconds} of the range in the after version"},
+            {"passageAvailable", "Both passage WAVs rendered"},
+            {"reason", "Why the scope is song or none"}}},
+        {"audio", "GET /api/audio/transactions/{id}/{before|after}?scope=song|passage; song is the default and starts at beat 0"}
+    };
     out["meta"] = {{"actor", "agent | musician"}, {"transactionToken", "Sent automatically by the SDK inside a transaction"},
                    {"expectedRevision", "Reject unless the session is at this revision"},
                    {"dryRun", "Validate and simulate without changing the session"},

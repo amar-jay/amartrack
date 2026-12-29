@@ -1,4 +1,6 @@
 #include "DiffEngine.h"
+#include <map>
+#include <set>
 
 #include <chrono>
 #include <cmath>
@@ -154,6 +156,23 @@ json DiffEngine::computeDiff(const json& beforeState, const json& afterState) {
                 }
                 if (bt.value("instrumentPreset", "") != at.value("instrumentPreset", "")) {
                     tChanges.push_back("Preset: " + bt.value("instrumentPreset", "") + " -> " + at.value("instrumentPreset", ""));
+                }
+                {
+                    std::map<std::string, json> bLanes, aLanes;
+                    if (bt.contains("automation")) for (const auto& l : bt["automation"]) bLanes[l.value("target", "")] = l;
+                    if (at.contains("automation")) for (const auto& l : at["automation"]) aLanes[l.value("target", "")] = l;
+                    std::set<std::string> targets;
+                    for (const auto& [k, _] : bLanes) targets.insert(k);
+                    for (const auto& [k, _] : aLanes) targets.insert(k);
+                    for (const auto& target : targets) {
+                        auto b = bLanes.count(target) ? bLanes[target]["points"] : json::array();
+                        auto a2 = aLanes.count(target) ? aLanes[target]["points"] : json::array();
+                        if (b != a2) {
+                            auto name = (aLanes.count(target) ? aLanes[target] : bLanes[target]).value("name", target);
+                            tChanges.push_back(a2.empty() ? "Automation cleared: " + name
+                                                          : "Automation: " + name + " (" + std::to_string(a2.size()) + " points)");
+                        }
+                    }
                 }
                 if (!tChanges.empty()) {
                     diff["tracksModified"].push_back({
@@ -417,8 +436,10 @@ json DiffEngine::toPublicJson(const StoredTransaction& tx) {
         {"timestamp", tx.timestamp},
         {"status", tx.status},
         {"diff", tx.diff},
-        {"hasBeforeAudio", !tx.beforeAudioPath.empty()},
-        {"hasAfterAudio", !tx.afterAudioPath.empty()}
+        // True when the version can be fetched (rendered on demand from the snapshot if needed).
+        {"hasBeforeAudio", !tx.beforeAudioPath.empty() || !tx.audition.is_null()},
+        {"hasAfterAudio", !tx.afterAudioPath.empty() || !tx.audition.is_null()},
+        {"audition", tx.audition}
     };
 }
 

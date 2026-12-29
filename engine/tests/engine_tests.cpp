@@ -226,6 +226,76 @@ int runAmartrackEngineTests() {
         std::cout << "  PASS: Region import, full duplicate, reverse, region peaks, dry run" << std::endl;
     }
 
+    // 12. Automation, bounce, collect, passage-scoped A/B.
+    {
+        std::string trackId = studio.getSessionState()["tracks"][1]["id"];
+        auto bad = studio.setAutomation(trackId, "volume", {{{"beat", 0.0}, {"value", 40.0}}}, "agent");
+        EXPECT(!bad["ok"].get<bool>(), "Out-of-range automation value is rejected");
+        EXPECT(!studio.setAutomation(trackId, "nope", nlohmann::json::array(), "agent")["ok"].get<bool>(), "Unknown target is rejected");
+        auto lane = studio.setAutomation(trackId, "volume",
+            {{{"beat", 8.0}, {"value", -30.0}}, {{"beat", 0.0}, {"value", 0.0}, {"curve", 0.5}}}, "agent");
+        EXPECT(lane["ok"].get<bool>(), "Volume automation succeeds");
+        auto pts = lane["lane"]["points"];
+        EXPECT(pts.size() == 2 && pts[0]["beat"] == 0.0 && std::fabs(pts[1]["value"].get<double>() + 30.0) < 0.2,
+               "Points are sorted and round-trip in dB");
+        bool listed = false;
+        auto afterAutomation = studio.getSessionState();
+        for (const auto& t : afterAutomation["tracks"]) if (t["id"] == trackId) {
+            for (const auto& l : t["automation"]) if (l["target"] == "volume" && l["points"].size() == 2) listed = true;
+        }
+        EXPECT(listed, "Session lists the automation lane on the track");
+        auto targets = studio.getAutomation(trackId)["lanes"];
+        EXPECT(targets.size() >= 2, "Automation targets include volume and pan");
+        EXPECT(studio.setAutomation(trackId, "volume", nlohmann::json::array(), "agent")["lane"]["points"].empty(), "Empty points clear");
+        std::cout << "    ok: automation" << std::endl;
+
+        auto b = studio.bounce(0.0, 4.0, {trackId}, "Keys bounce", trackId, 48.0, "agent");
+        EXPECT(b["ok"].get<bool>() && juce::File(b["file"].get<std::string>()).existsAsFile(), "Bounce writes a new asset");
+        EXPECT(juce::File(b["file"].get<std::string>()).withFileExtension("json").existsAsFile(), "Bounce records provenance");
+        EXPECT(std::fabs(b["clip"]["startBeat"].get<double>() - 48.0) < 1e-3, "Bounce is placed at the requested beat");
+        std::cout << "    ok: bounce" << std::endl;
+
+        auto bundleDir = tmpDir.getChildFile("bundle");
+        auto c = studio.collectProject(bundleDir.getFullPathName().toStdString(), true);
+        EXPECT(c["ok"].get<bool>() && c["complete"].get<bool>() && c["assets"].get<int>() >= 2, "Collect copies the media");
+        auto bundled = bundleDir.getChildFile(juce::File(c["edit"].get<std::string>()).getFileName()).loadFileAsString();
+        EXPECT(bundled.contains("source=\"media/") && juce::File(c["zip"].get<std::string>()).existsAsFile(),
+               "Bundled edit uses relative media paths, and the zip exists");
+        EXPECT(!studio.collectProject(bundleDir.getFullPathName().toStdString(), false)["ok"].get<bool>(), "Non-empty bundle dir is refused");
+        std::cout << "    ok: collect" << std::endl;
+
+        // A note edit in bar 3 audits only that passage.
+        std::string midiClip;
+        auto current = studio.getSessionState();
+        for (const auto& t : current["tracks"]) for (const auto& cl : t["clips"]) {
+            if (cl["type"] == "midi" && !cl["notes"].empty() && cl["startBeat"] == 0.0 && cl["lengthBeats"].get<double>() >= 16.0) midiClip = cl["id"];
+        }
+        EXPECT(!midiClip.empty(), "A 16-beat MIDI clip exists");
+        EXPECT(studio.beginTransaction("agent", "Bar 3 tweak", "")["ok"].get<bool>(), "Begin");
+        EXPECT(studio.addNotes(midiClip, {{{"pitch", 74}, {"startBeat", 9.0}, {"lengthBeats", 1.0}, {"velocity", 90}}}, "agent")["ok"].get<bool>(), "Note added");
+        auto commit = studio.commitTransaction();
+        auto audition = commit["transaction"]["audition"];
+        EXPECT(commit["transaction"]["hasBeforeAudio"].get<bool>(), "A/B is available");
+        // A note at beat 9 (bar 3): passage is bar 2 lead-in through two bars after bar 3.
+        EXPECT(audition["scope"] == "passage" && audition["startBeat"] == 4.0 && audition["endBeat"] == 20.0,
+               "Note-level change audits only its bars (got " + audition.dump() + ")");
+        std::string txId = commit["transaction"]["id"];
+        std::string err;
+        if (audition["scope"] == "passage") {
+            EXPECT(audition["passageAvailable"].get<bool>(), "Both passage renders exist");
+            auto pb = studio.getTransactionAudio(txId, true, err, "passage");
+            auto pa = studio.getTransactionAudio(txId, false, err, "passage");
+            EXPECT(pb.existsAsFile() && pa.existsAsFile() && std::llabs(pb.getSize() - pa.getSize()) < 4096,
+                   "Before/after passages cover the same range");
+        }
+        auto sb = studio.getTransactionAudio(txId, true, err, "song");
+        auto sa = studio.getTransactionAudio(txId, false, err, "song");
+        EXPECT(sb.existsAsFile() && sa.existsAsFile() && std::llabs(sb.getSize() - sa.getSize()) < 4096,
+               "Full-song versions are rendered on demand and aligned");
+        std::cout << "  PASS: Automation, bounce, collect, passage-scoped A/B (" << audition["scope"] << " "
+                  << audition["startBeat"] << "-" << audition["endBeat"] << ")" << std::endl;
+    }
+
     tmpDir.deleteRecursively();
     std::cout << "ALL AMARTRACK TRACKTION ENGINE TESTS PASSED!" << std::endl;
     return 0;

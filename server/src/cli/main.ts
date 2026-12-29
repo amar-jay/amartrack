@@ -21,9 +21,12 @@ Commands
   notes [--track ID] [--clip ID] [beat range]
                                        Read notes with sequence and timeline coordinates
   operations [--schema]                List callable mutations; --schema adds each object's fields from the engine
-  call OP [JSON_ARRAY|-] [--expect-revision N] [--dry-run] [--force]
+  call OP [JSON_ARRAY|-] [--expect-revision N] [--dry-run] [--compact] [--force]
                                        Call a named mutation, optionally reading JSON from stdin.
                                        --dry-run validates and simulates without changing the session
+                                       --compact returns {ok, revision, …} instead of the full session
+  automation TRACK_ID                  Automation lanes and every automatable target on a track
+  collect [ENGINE_DIR] [--zip]         Bundle the session and its media into a portable directory
   run FILE.mjs [-- SCRIPT_ARGS...]      Run a JavaScript module with the scripting SDK
   cues [--all]                         List the musician's open cues (marks, notes, samples)
   cue CUE_ID [--listen DIR]            One cue with its context: bars, seconds, track, clips, sample clip.
@@ -43,8 +46,8 @@ Commands
                                        Write the rendered WAV to a local file and report audio stats
   stems DIRECTORY [--track ID[,ID...]] [beat range]
                                        Render each track to its own WAV, with audio stats
-  render OUTPUT.wav --transaction ID --version before|after
-                                       Download a cached transaction audition
+  render OUTPUT.wav --transaction ID --version before|after [--scope song|passage]
+                                       Download a transaction audition (song from beat 0, or the changed passage)
 
 Options
   --start BEAT, --end BEAT              Absolute beat range with an exclusive end
@@ -110,6 +113,9 @@ async function execute(argv: string[]) {
       window: { type: 'string' },
       force: { type: 'boolean' },
       'dry-run': { type: 'boolean' },
+      compact: { type: 'boolean' },
+      zip: { type: 'boolean' },
+      scope: { type: 'string' },
       schema: { type: 'boolean' },
       ack: { type: 'boolean' },
       wait: { type: 'string' },
@@ -130,12 +136,12 @@ async function execute(argv: string[]) {
     if (args.length < min || args.length > max || args.some(arg => !arg.trim())) {
       throw new Error(`Invalid arguments for ${command}. Use --help for usage.`);
     }
-    for (const key of ['start', 'end', 'track', 'clip', 'transaction', 'version', 'window', 'expect-revision', 'wait', 'listen'] as const) {
+    for (const key of ['start', 'end', 'track', 'clip', 'transaction', 'version', 'window', 'expect-revision', 'wait', 'listen', 'scope'] as const) {
       if (values[key] !== undefined && !options.includes(key)) throw new Error(`--${key} is unavailable for ${command}`);
       if (values[key] !== undefined && !values[key].trim()) throw new Error(`--${key} requires a value`);
     }
     if (scriptArgs.length && command !== 'run') throw new Error('Arguments after -- are only available to run');
-    for (const flag of ['force', 'dry-run', 'schema', 'ack', 'all'] as const) {
+    for (const flag of ['force', 'dry-run', 'schema', 'ack', 'all', 'compact', 'zip'] as const) {
       if (values[flag] && !options.includes(flag)) throw new Error(`--${flag} is unavailable for ${command}`);
     }
   }
@@ -168,8 +174,9 @@ async function execute(argv: string[]) {
       break;
     }
     case 'call':
-      check(1, 2, ['expect-revision', 'force', 'dry-run']);
+      check(1, 2, ['expect-revision', 'force', 'dry-run', 'compact']);
       studio.dryRun = !!values['dry-run'];
+      studio.compact = !!values.compact;
       result = await callOperation(studio, args[0], await readJsonArgument(args[1]), { force: values.force });
       break;
     case 'run': check(1); result = await runScript(studio, args[0], scriptArgs); break;
@@ -197,6 +204,8 @@ async function execute(argv: string[]) {
       });
       break;
     case 'history': check(0); result = await studio.getHistory(); break;
+    case 'automation': check(1); result = await studio.getAutomation(args[0]); break;
+    case 'collect': check(0, 1, ['zip']); result = await studio.collectProject({ ...(args[0] ? { directory: args[0] } : {}), zip: !!values.zip }); break;
     case 'accept': check(1); result = await studio.acceptTransaction(args[0]); break;
     case 'revert': check(1); result = await studio.revertTransaction(args[0]); break;
     case 'saved': check(0); result = await studio.listSavedSessions(); break;
@@ -205,12 +214,13 @@ async function execute(argv: string[]) {
     case 'stems': check(1, 1, ['start', 'end', 'track', 'window']); result = await studio.renderStems(args[0], { ...range, trackIds: trackList, windowSeconds }); break;
     case 'render': {
       if (values.transaction !== undefined || values.version !== undefined) {
-        check(1, 1, ['transaction', 'version']);
-        const { transaction, version } = values;
+        check(1, 1, ['transaction', 'version', 'scope']);
+        const { transaction, version, scope = 'song' } = values;
         if (!transaction || (version !== 'before' && version !== 'after')) {
           throw new Error('Transaction audio requires --transaction ID and --version before|after');
         }
-        result = await studio.renderTransactionWav(args[0], transaction, version);
+        if (scope !== 'song' && scope !== 'passage') throw new Error('--scope must be song or passage');
+        result = await studio.renderTransactionWav(args[0], transaction, version, scope);
       } else {
         check(1, 1, ['start', 'end', 'track', 'window']);
         result = await studio.renderWav(args[0], { ...range, trackIds: trackList, windowSeconds });

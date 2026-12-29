@@ -148,6 +148,23 @@ void ApiServer::registerRoutes() {
         }
     });
 
+    // Opt-in compact responses (?compact=1 or X-Amartrack-Compact: 1): drop the full
+    // session and history from JSON results and report the revision instead.
+    server_->set_post_routing_handler([](const httplib::Request& req, httplib::Response& res) {
+        auto flag = req.has_param("compact") ? req.get_param_value("compact") : req.get_header_value("X-Amartrack-Compact");
+        if (flag != "1" && flag != "true") return;
+        if (res.get_header_value("Content-Type").rfind("application/json", 0) != 0) return;
+        auto body = json::parse(res.body, nullptr, false);
+        if (!body.is_object() || !body.contains("session") || req.path == "/api/session") return;
+        if (body["session"].is_object()) body["revision"] = body["session"].value("revision", 0);
+        body.erase("session");
+        body.erase("history");
+        res.set_content(body.dump(), "application/json");
+        // httplib has already set Content-Length for the original body; replace it.
+        res.headers.erase("Content-Length");
+        res.set_header("Content-Length", std::to_string(res.body.size()));
+    });
+
     server_->Get("/api/schema", [](const httplib::Request&, httplib::Response& res) {
         sendJson(res, {{"ok", true}, {"schemas", schemasJson()}});
     });
@@ -594,6 +611,40 @@ void ApiServer::registerRoutes() {
     });
 
     // Audio Rendering, A/B Audition, Note Preview & Master WAV Export
+    // Automation
+    server_->Get(R"(/api/tracks/([^/]+)/automation)", [this](const httplib::Request& req, httplib::Response& res) {
+        std::string tid = req.matches[1];
+        sendResult(res, runOnEngine([this, tid] { return engine_.getAutomation(tid); }));
+    });
+    server_->Put(R"(/api/tracks/([^/]+)/automation)", [this](const httplib::Request& req, httplib::Response& res) {
+        std::string tid = req.matches[1];
+        auto b = parseBody(req);
+        validateRequest("setAutomation", b);
+        if (!b.contains("target")) throw InvalidRequest("setAutomation requires target");
+        sendResult(res, guardedWrite(writeGuard(req, b), [this, tid, b] {
+            return engine_.setAutomation(tid, b.value("target", ""), b.value("points", json::array()), b.value("actor", "musician"));
+        }));
+    });
+
+    // Bounce a range to a new audio asset (optionally placed on a track)
+    server_->Post("/api/audio/bounce", [this](const httplib::Request& req, httplib::Response& res) {
+        auto b = parseBody(req);
+        validateRequest("bounce", b);
+        std::vector<std::string> trackIds;
+        for (const auto& id : b.value("trackIds", json::array())) trackIds.push_back(id.get<std::string>());
+        sendResult(res, guardedWrite(writeGuard(req, b), [this, b, trackIds] {
+            return engine_.bounce(b.value("startBeat", 0.0), b.value("endBeat", -1.0), trackIds, b.value("name", ""),
+                                  b.value("targetTrackId", ""), b.value("placeAtBeat", -1.0), b.value("actor", "musician"));
+        }));
+    });
+
+    // Collect the session and its media into a portable bundle
+    server_->Post("/api/session/collect", [this](const httplib::Request& req, httplib::Response& res) {
+        auto b = parseBody(req);
+        validateRequest("collectProject", b);
+        sendResult(res, runOnEngine([this, b] { return engine_.collectProject(b.value("directory", ""), b.value("zip", false)); }));
+    });
+
     // Ranged / per-track render. trackId may repeat or be comma-separated.
     // Failures return JSON errors (never a silent WAV).
     server_->Get("/api/audio/mix", [this](const httplib::Request& req, httplib::Response& res) {
@@ -626,13 +677,18 @@ void ApiServer::registerRoutes() {
     server_->Get(R"(/api/audio/transactions/([^/]+)/(before|after))", [this](const httplib::Request& req, httplib::Response& res) {
         std::string txId = req.matches[1];
         bool isBefore = (req.matches[2] == "before");
+        std::string scope = req.has_param("scope") ? req.get_param_value("scope") : "song";
+        if (scope != "song" && scope != "passage") {
+            sendJson(res, {{"ok", false}, {"code", "invalid_argument"}, {"error", "scope must be song or passage"}}, 400);
+            return;
+        }
         std::string error;
-        auto wav = runOnEngine([this, txId, isBefore, &error] {
-            return engine_.getTransactionAudio(txId, isBefore, error);
+        auto wav = runOnEngine([this, txId, isBefore, scope, &error] {
+            return engine_.getTransactionAudio(txId, isBefore, error, scope);
         });
         if (!error.empty()) {
             sendJson(res, {{"ok", false}, {"code", "render_failed"}, {"error", error}},
-                     error.rfind("Transaction not found", 0) == 0 ? 404 : 500);
+                     (error.rfind("Transaction not found", 0) == 0 || error.find("no audition passage") != std::string::npos) ? 404 : 500);
             return;
         }
         sendWavFile(res, wav);

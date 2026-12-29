@@ -9,6 +9,8 @@
 #include <random>
 #include <sstream>
 #include <unordered_set>
+#include <set>
+#include <map>
 
 namespace amartrack {
 
@@ -399,8 +401,113 @@ json StudioEngine::serializeTrack(te::AudioTrack& track, int index) const {
         {"armed", armed},
         {"instrumentPreset", preset},
         {"plugins", pluginsArr},
-        {"clips", clipsArr}
+        {"clips", clipsArr},
+        {"automation", serializeAutomation(track, false)}
     };
+}
+
+// =============================================================================
+// Automation
+// =============================================================================
+
+std::vector<StudioEngine::AutomationTarget> StudioEngine::automationTargets(te::AudioTrack& track) const {
+    std::vector<AutomationTarget> out;
+    if (auto* vp = track.getVolumePlugin()) {
+        if (vp->volParam) out.push_back({"volume", "Volume", "dB", -60.0, 6.0, vp->volParam.get()});
+        if (vp->panParam) out.push_back({"pan", "Pan", "-1 left … 1 right", -1.0, 1.0, vp->panParam.get()});
+    }
+    for (auto* p : track.pluginList.getPlugins()) {
+        if (dynamic_cast<te::VolumeAndPanPlugin*>(p) || dynamic_cast<te::LevelMeterPlugin*>(p)) continue;
+        auto pid = ensurePluginId(*p);
+        for (auto* param : p->getAutomatableParameters()) {
+            if (!param) continue;
+            auto range = param->getValueRange();
+            out.push_back({"plugin/" + pid + "/" + param->paramID.toStdString(),
+                           p->getName().toStdString() + " " + param->getParameterName().toStdString(),
+                           "parameter value", range.getStart(), range.getEnd(), param});
+        }
+    }
+    return out;
+}
+
+double StudioEngine::automationToUser(const AutomationTarget& t, float raw) const {
+    return t.id == "volume" ? te::volumeFaderPositionToDB(raw) : raw;
+}
+
+float StudioEngine::automationFromUser(const AutomationTarget& t, double value) const {
+    double v = clampVal(value, t.min, t.max);
+    return t.id == "volume" ? te::decibelsToVolumeFaderPosition(static_cast<float>(v)) : static_cast<float>(v);
+}
+
+json StudioEngine::serializeAutomation(te::AudioTrack& track, bool includeEmpty) const {
+    json lanes = json::array();
+    for (const auto& t : automationTargets(track)) {
+        auto& curve = t.param->getCurve();
+        int n = curve.getNumPoints();
+        if (n == 0 && !includeEmpty) continue;
+        json points = json::array();
+        for (int i = 0; i < n; ++i) {
+            double beat = edit_->tempoSequence.toBeats(curve.getPointTime(i)).inBeats();
+            points.push_back({{"beat", std::round(beat * 1000.0) / 1000.0},
+                              {"value", std::round(automationToUser(t, curve.getPointValue(i)) * 1000.0) / 1000.0},
+                              {"curve", curve.getPointCurve(i)}});
+        }
+        json lane = {{"target", t.id}, {"name", t.name}, {"unit", t.unit}, {"min", t.min}, {"max", t.max}, {"points", points}};
+        if (includeEmpty) lane["value"] = std::round(automationToUser(t, t.param->getCurrentValue()) * 1000.0) / 1000.0;
+        lanes.push_back(lane);
+    }
+    return lanes;
+}
+
+json StudioEngine::getAutomation(const std::string& trackId) const {
+    auto* track = findTrackById(trackId);
+    if (!track) return {{"ok", false}, {"error", "Track not found: " + trackId}};
+    return {{"ok", true}, {"trackId", trackId}, {"lanes", serializeAutomation(*track, true)}};
+}
+
+json StudioEngine::setAutomation(const std::string& trackId, const std::string& target, const json& points,
+                                 const std::string& actor) {
+    auto* track = findTrackById(trackId);
+    if (!track) return {{"ok", false}, {"error", "Track not found: " + trackId}};
+    auto targets = automationTargets(*track);
+    const AutomationTarget* t = nullptr;
+    for (const auto& candidate : targets) if (candidate.id == target) { t = &candidate; break; }
+    if (!t) {
+        return {{"ok", false}, {"code", "invalid_argument"},
+                {"error", "Unknown automation target \"" + target + "\" on " + trackId
+                          + ". Use volume, pan, or plugin/<pluginId>/<paramId> (see the track's automation targets)."}};
+    }
+    if (!points.is_array()) return {{"ok", false}, {"code", "invalid_argument"}, {"error", "points must be an array"}};
+    std::vector<std::tuple<double, double, double>> parsed;
+    for (const auto& p : points) {
+        double beat = p.value("beat", -1.0), value = p.value("value", 0.0), curve = p.value("curve", 0.0);
+        if (beat < 0.0) return {{"ok", false}, {"code", "invalid_argument"}, {"error", "Every point needs a nonnegative beat"}};
+        if (value < t->min - 1e-9 || value > t->max + 1e-9) {
+            return {{"ok", false}, {"code", "invalid_argument"},
+                    {"error", "Value " + juce::String(value).toStdString() + " is outside " + t->name + " range ["
+                              + juce::String(t->min).toStdString() + ", " + juce::String(t->max).toStdString() + "]"}};
+        }
+        if (curve < -1.0 || curve > 1.0) return {{"ok", false}, {"code", "invalid_argument"}, {"error", "curve must be between -1 and 1"}};
+        parsed.emplace_back(beat, value, curve);
+    }
+    std::sort(parsed.begin(), parsed.end());
+
+    auto beforeState = getSessionState();
+    auto beforeXml = exportEditXml();
+    auto beforeMeta = meta_.toJson();
+
+    auto& curveRef = t->param->getCurve();
+    curveRef.clear();
+    for (const auto& [beat, value, curve] : parsed) {
+        curveRef.addPoint(edit_->tempoSequence.toTime(te::BeatPosition::fromBeats(beat)),
+                          automationFromUser(*t, value), static_cast<float>(curve));
+    }
+
+    finalizeMutation(actor, (parsed.empty() ? "Clear " : "Automate ") + t->name + " on \"" + track->getName().toStdString() + "\"",
+                     beforeState, beforeXml, beforeMeta, true);
+    json lane;
+    for (const auto& l : serializeAutomation(*track, true)) if (l["target"] == target) lane = l;
+    return {{"ok", true}, {"trackId", trackId}, {"lane", lane}, {"session", getSessionState()}};
 }
 
 json StudioEngine::getSessionState() const {
@@ -682,6 +789,126 @@ json StudioEngine::guardReplace(bool force, std::string& backupPath) {
     return nullptr;
 }
 
+// =============================================================================
+// Bounce (render to a new asset) and Collect (portable bundle)
+// =============================================================================
+
+json StudioEngine::bounce(double startBeat, double endBeat, const std::vector<std::string>& trackIds,
+                          const std::string& name, const std::string& targetTrackId, double placeAtBeat,
+                          const std::string& actor) {
+    if (!targetTrackId.empty() && !findTrackById(targetTrackId)) {
+        return {{"ok", false}, {"code", "invalid_argument"}, {"error", "Target track not found: " + targetTrackId}};
+    }
+    auto label = name.empty() ? std::string("Bounce") : name;
+    auto file = audioDir_.getChildFile("bounces").getChildFile(
+        juce::File::createLegalFileName(juce::String(label)) + "-r" + juce::String(revision_) + "-" + juce::String(genId("b")) + ".wav");
+    double endB = endBeat >= 0.0 ? endBeat : computeSessionLengthBeats();
+    auto error = renderEditRangeToFile(file, startBeat, endB, trackIds);
+    if (!error.empty()) return {{"ok", false}, {"code", "render_failed"}, {"error", error}};
+
+    json provenance = {
+        {"kind", "bounce"}, {"sessionId", meta_.id}, {"sessionName", meta_.name}, {"revision", revision_},
+        {"startBeat", startBeat}, {"endBeat", endB}, {"trackIds", trackIds}, {"tempo", edit_->tempoSequence.getTempo(0)->getBpm()},
+        {"createdAt", juce::Time::getCurrentTime().toISO8601(true).toStdString()}
+    };
+    file.withFileExtension("json").replaceWithText(provenance.dump(2));
+
+    json out = {{"ok", true}, {"file", file.getFullPathName().toStdString()}, {"provenance", provenance}};
+    if (!targetTrackId.empty()) {
+        auto placed = addAudioClip(targetTrackId, label, file.getFullPathName().toStdString(),
+                                   placeAtBeat >= 0.0 ? placeAtBeat : startBeat, -1.0, actor);
+        if (!placed.value("ok", false)) return placed;
+        out["clip"] = placed["clip"];
+        out["session"] = placed["session"];
+    }
+    return out;
+}
+
+json StudioEngine::collectProject(const std::string& directory, bool zip) {
+    if (!edit_) return {{"ok", false}, {"error", "No session is open"}};
+    auto legal = juce::File::createLegalFileName(juce::String(meta_.name));
+    auto stamp = juce::Time::getCurrentTime().formatted("%Y%m%d-%H%M%S");
+    juce::File dest = directory.empty()
+        ? workspaceDir_.getChildFile("exports").getChildFile(legal + "-" + stamp)
+        : juce::File(directory);
+    if (dest.exists() && dest.getNumberOfChildFiles(juce::File::findFilesAndDirectories) > 0) {
+        return {{"ok", false}, {"code", "invalid_argument"}, {"error", "Bundle directory is not empty: " + dest.getFullPathName().toStdString()}};
+    }
+    auto media = dest.getChildFile("media");
+    media.createDirectory();
+
+    edit_->flushState();
+    auto state = edit_->state.createCopy();
+    state.setProperty("amartrackMeta", juce::String(meta_.toJson().dump()), nullptr);
+    absolutizeSources(state, currentEditFile_.getParentDirectory());
+
+    json assets = json::array();
+    json missing = json::array();
+    std::map<std::string, std::string> copied;  // absolute source -> relative bundle path
+    std::function<void(juce::ValueTree)> visit = [&](juce::ValueTree tree) {
+        static const juce::Identifier sourceId("source");
+        if (tree.hasProperty(sourceId)) {
+            auto value = tree.getProperty(sourceId).toString();
+            juce::File f(value);
+            if (value.isNotEmpty() && juce::File::isAbsolutePath(value)) {
+                auto key = f.getFullPathName().toStdString();
+                if (!copied.count(key)) {
+                    if (!f.existsAsFile()) {
+                        missing.push_back(key);
+                        copied[key] = "";
+                    } else {
+                        auto hash = juce::SHA256(f).toHexString().substring(0, 12);
+                        auto rel = "media/" + hash + "-" + f.getFileName();
+                        f.copyFileTo(dest.getChildFile(rel));
+                        copied[key] = rel.toStdString();
+                        assets.push_back({{"path", rel.toStdString()}, {"originalPath", key},
+                                          {"sha256", juce::SHA256(f).toHexString().toStdString()}, {"bytes", f.getSize()}});
+                    }
+                }
+                if (!copied[key].empty()) tree.setProperty(sourceId, juce::String(copied[key]), nullptr);
+            }
+        }
+        for (int i = 0; i < tree.getNumChildren(); ++i) visit(tree.getChild(i));
+    };
+    visit(state);
+
+    auto editFile = dest.getChildFile(legal + ".tracktionedit");
+    auto xml = state.createXml();
+    if (!xml || !xml->writeTo(editFile)) return {{"ok", false}, {"error", "Failed to write bundled edit"}};
+
+    // Verify the relocated bundle: every relative reference must resolve beside the edit.
+    json unresolved = json::array();
+    for (const auto& [_, rel] : copied) {
+        if (!rel.empty() && !dest.getChildFile(rel).existsAsFile()) unresolved.push_back(rel);
+    }
+    json manifest = {{"session", meta_.name}, {"edit", editFile.getFileName().toStdString()},
+                     {"revision", revision_}, {"createdAt", juce::Time::getCurrentTime().toISO8601(true).toStdString()},
+                     {"assets", assets}, {"missing", missing}};
+    dest.getChildFile("manifest.json").replaceWithText(manifest.dump(2));
+
+    // ok means the bundle was written; complete means every referenced file is inside it.
+    json out = {{"ok", true}, {"complete", missing.empty() && unresolved.empty()},
+                {"directory", dest.getFullPathName().toStdString()},
+                {"edit", editFile.getFullPathName().toStdString()}, {"assets", assets.size()},
+                {"missing", missing}, {"unresolved", unresolved}};
+    if (zip) {
+        juce::ZipFile::Builder builder;
+        for (const auto& f : dest.findChildFiles(juce::File::findFiles, true)) {
+            builder.addFile(f, 6, legal + "/" + f.getRelativePathFrom(dest).replaceCharacter('\\', '/'));
+        }
+        auto zipFile = dest.getSiblingFile(dest.getFileName() + ".zip");
+        zipFile.deleteFile();
+        juce::FileOutputStream stream(zipFile);
+        if (!stream.openedOk() || !builder.writeToStream(stream, nullptr)) {
+            out["zipError"] = "Bundle written, but the zip could not be created";
+        } else {
+            stream.flush();
+            out["zip"] = zipFile.getFullPathName().toStdString();
+        }
+    }
+    return out;
+}
+
 json StudioEngine::dryRun(const std::function<json()>& mutation) {
     // Simulate on the live edit, then restore everything: edit, meta, revisions,
     // undo/redo, review history, and caches. No events or autosave are emitted.
@@ -755,12 +982,9 @@ json StudioEngine::beginTransaction(const std::string& actor, const std::string&
     auto beforeXml = exportEditXml();
     auto beforeMeta = meta_.toJson();
 
-    // Render and cache the "Before" audio mix so the musician can A/B audition immediately!
-    juce::File beforeAudioFile = renderCacheDir_.getChildFile("before_rev_" + std::to_string(revision_) + ".wav");
+    // No render at begin: the audition passage is only known at commit, and the
+    // "before" version is rendered from this snapshot then (or on demand).
     std::string beforeAudioPath;
-    if (renderEditRangeToFile(beforeAudioFile, 0.0, computeSessionLengthBeats()).empty()) {
-        beforeAudioPath = beforeAudioFile.getFullPathName().toStdString();
-    }
 
     std::string txId = diffEngine_.beginTransaction(
         actor, title, prompt, revision_,
@@ -793,17 +1017,37 @@ json StudioEngine::commitTransaction() {
     auto afterXml = exportEditXml();
     auto afterMeta = meta_.toJson();
 
-    // Render and cache "After" audio for instant A/B auditioning
-    juce::File afterAudioFile = renderCacheDir_.getChildFile("after_" + active.id + ".wav");
-    std::string afterAudioPath;
-    if (renderEditRangeToFile(afterAudioFile, 0.0, computeSessionLengthBeats()).empty()) {
-        afterAudioPath = afterAudioFile.getFullPathName().toStdString();
-        // Also populate current mix cache so Playback is instant!
-        cachedMixFile_ = afterAudioFile;
-        cachedMixAudioRevision_ = audioRevision_;
+    // Passage-scoped A/B: render only the bars that changed (padded, bar-aligned),
+    // both versions over the same beat range so they line up in song time.
+    auto audition = computeAuditionRange(active.beforeSnapshot, afterState);
+    std::string beforePassage, afterPassage;
+    if (audition["scope"] != "none") {
+        double a = audition["startBeat"], b = audition["endBeat"];
+        auto beforeFile = renderCacheDir_.getChildFile("before_passage_" + active.id + ".wav");
+        auto afterFile = renderCacheDir_.getChildFile("after_passage_" + active.id + ".wav");
+        auto beforeError = renderSnapshotRange(active.beforeEditXml, a, b, beforeFile);
+        auto afterError = renderEditRangeToFile(afterFile, a, b);
+        if (beforeError.empty()) beforePassage = beforeFile.getFullPathName().toStdString();
+        else audition["beforeError"] = beforeError;
+        if (afterError.empty()) afterPassage = afterFile.getFullPathName().toStdString();
+        else audition["afterError"] = afterError;
     }
+    // Seconds per version: a tempo change inside the transaction moves the same beats.
+    auto secondsIn = [](const json& state, double beat) { return beat * 60.0 / std::max(1.0, state.value("tempo", 120.0)); };
+    double a = audition["startBeat"], b = audition["endBeat"];
+    audition["before"] = {{"startSeconds", secondsIn(active.beforeSnapshot, a)}, {"endSeconds", secondsIn(active.beforeSnapshot, b)}};
+    audition["after"] = {{"startSeconds", secondsIn(afterState, a)}, {"endSeconds", secondsIn(afterState, b)}};
+    audition["passageAvailable"] = !beforePassage.empty() && !afterPassage.empty();
 
-    auto committed = diffEngine_.commitTransaction(revision_, afterState, afterXml, afterMeta, afterAudioPath);
+    auto committed = diffEngine_.commitTransaction(revision_, afterState, afterXml, afterMeta, "");
+    if (committed) {
+        if (auto* stored = diffEngine_.findTransactionMutable(committed->id)) {
+            stored->audition = audition;
+            stored->beforePassagePath = beforePassage;
+            stored->afterPassagePath = afterPassage;
+            committed = *stored;
+        }
+    }
     activeTxToken_.clear();
     activeTxId_.clear();
     notifyChange();
@@ -1153,6 +1397,11 @@ json StudioEngine::saveSessionToFile(const std::string& filePath) {
     target.getParentDirectory().createDirectory();
 
     edit_->flushState();
+    // Relative media references point beside the old edit file; make them absolute so
+    // saving elsewhere (Save As) never leaves the new file pointing at missing media.
+    if (target.getParentDirectory() != currentEditFile_.getParentDirectory()) {
+        absolutizeSources(edit_->state, currentEditFile_.getParentDirectory());
+    }
     // Embed Amartrack metadata cleanly inside the Edit ValueTree so .tracktionedit is self-contained
     edit_->state.setProperty("amartrackMeta", juce::String(meta_.toJson().dump()), nullptr);
 
@@ -2305,32 +2554,106 @@ json StudioEngine::renderRange(double startBeat, double endBeat, const std::vect
     return {{"ok", true}, {"cached", false}, {"temporary", !isFullDefaultMix}};
 }
 
-juce::File StudioEngine::getTransactionAudio(const std::string& txId, bool beforeVersion) {
-    std::string error;
-    return getTransactionAudio(txId, beforeVersion, error);
-}
+json StudioEngine::computeAuditionRange(const json& before, const json& after) const {
+    double songEnd = std::max(before.value("lengthBeats", 0.0), after.value("lengthBeats", 0.0));
+    int num = after.value("timeSigNumerator", 4), den = after.value("timeSigDenominator", 4);
+    double beatsPerBar = std::max(1.0, num * 4.0 / std::max(1, den));
+    json whole = {{"scope", "song"}, {"startBeat", 0.0}, {"endBeat", songEnd}, {"songEndBeat", songEnd}};
 
-juce::File StudioEngine::getTransactionAudio(const std::string& txId, bool beforeVersion, std::string& error) {
-    const auto* tx = diffEngine_.findTransaction(txId);
-    if (!tx) { error = "Transaction not found: " + txId; return {}; }
-    std::string path = beforeVersion ? tx->beforeAudioPath : tx->afterAudioPath;
-    if (!path.empty()) {
-        juce::File f(path);
-        if (f.existsAsFile()) return f;
+    if (before.value("tempo", 0.0) != after.value("tempo", 0.0)
+        || before.value("timeSigNumerator", 4) != num || before.value("timeSigDenominator", 4) != den
+        || before.value("masterVolumeDb", 0.0) != after.value("masterVolumeDb", 0.0)
+        || before.value("masterPan", 0.0) != after.value("masterPan", 0.0)) {
+        whole["reason"] = "Tempo, meter or master changed";
+        return whole;
     }
 
-    // Lazily render on-demand from stored XML snapshot if not yet cached!
-    const std::string& xml = beforeVersion ? tx->beforeEditXml : tx->afterEditXml;
-    if (xml.empty()) { error = "Transaction has no stored snapshot to render"; return {}; }
+    std::map<std::string, json> bTracks, aTracks;
+    for (const auto& t : before.value("tracks", json::array())) bTracks[t.value("id", "")] = t;
+    for (const auto& t : after.value("tracks", json::array())) aTracks[t.value("id", "")] = t;
+    std::set<std::string> ids;
+    for (const auto& [k, _] : bTracks) ids.insert(k);
+    for (const auto& [k, _] : aTracks) ids.insert(k);
+
+    double lo = 1e18, hi = -1e18;
+    auto extend = [&](const json& clip) {
+        double start = clip.value("startBeat", 0.0);
+        lo = std::min(lo, start);
+        hi = std::max(hi, start + clip.value("lengthBeats", 0.0));
+    };
+    for (const auto& id : ids) {
+        bool inB = bTracks.count(id), inA = aTracks.count(id);
+        if (inB != inA) {
+            // An added or removed track only changes the song where it has clips.
+            for (const auto& c : (inA ? aTracks[id] : bTracks[id]).value("clips", json::array())) extend(c);
+            continue;
+        }
+        auto bt = bTracks[id], at = aTracks[id];
+        for (const char* key : {"volumeDb", "pan", "mute", "solo", "instrumentPreset", "plugins", "automation"}) {
+            if (bt.value(key, json()) != at.value(key, json())) {
+                whole["reason"] = std::string("Track-wide change (") + key + ") on " + at.value("name", id);
+                return whole;
+            }
+        }
+        std::map<std::string, json> bClips, aClips;
+        for (const auto& c : bt.value("clips", json::array())) bClips[c.value("id", "")] = c;
+        for (const auto& c : at.value("clips", json::array())) aClips[c.value("id", "")] = c;
+        for (const auto& [cid, c] : bClips) {
+            if (!aClips.count(cid)) { extend(c); continue; }
+            const auto& after = aClips[cid];
+            if (after == c) continue;
+            // Only the notes of a MIDI clip changed: the passage is just the changed notes.
+            json bRest = c, aRest = after;
+            bRest.erase("notes");
+            aRest.erase("notes");
+            if (c.value("type", "") == "midi" && bRest == aRest) {
+                double clipStart = c.value("startBeat", 0.0), clipEnd = clipStart + c.value("lengthBeats", 0.0);
+                double offset = c.value("contentOffsetBeats", 0.0);
+                std::map<std::string, json> bn, an;
+                for (const auto& n : c.value("notes", json::array())) bn[n.value("id", "")] = n;
+                for (const auto& n : after.value("notes", json::array())) an[n.value("id", "")] = n;
+                auto extendNote = [&](const json& n) {
+                    double ns = clipStart + n.value("startBeat", 0.0) - offset;
+                    double ne = ns + n.value("lengthBeats", 0.0);
+                    ns = std::max(ns, clipStart);
+                    ne = std::min(ne, clipEnd);
+                    if (ne > ns) { lo = std::min(lo, ns); hi = std::max(hi, ne); }
+                };
+                for (const auto& [nid, n] : bn) if (!an.count(nid) || an[nid] != n) extendNote(n);
+                for (const auto& [nid, n] : an) if (!bn.count(nid) || bn[nid] != n) extendNote(n);
+                continue;
+            }
+            extend(c);
+            extend(after);
+        }
+        for (const auto& [cid, c] : aClips) if (!bClips.count(cid)) extend(c);
+    }
+    if (hi < lo) {
+        return {{"scope", "none"}, {"startBeat", 0.0}, {"endBeat", 0.0}, {"songEndBeat", songEnd},
+                {"reason", "No audible change"}};
+    }
+    // One bar of lead-in, one bar plus a tail bar after (reverb/delay ring-out), on bar lines.
+    double start = std::max(0.0, std::floor(lo / beatsPerBar) * beatsPerBar - beatsPerBar);
+    double end = std::ceil(hi / beatsPerBar) * beatsPerBar + 2.0 * beatsPerBar;
+    end = std::min(end, std::ceil(songEnd / beatsPerBar) * beatsPerBar + beatsPerBar);
+    if (end - start >= songEnd * 0.8) {
+        whole["reason"] = "Changes span most of the song";
+        return whole;
+    }
+    return {{"scope", "passage"}, {"startBeat", start}, {"endBeat", end}, {"songEndBeat", songEnd},
+            {"changedStartBeat", lo}, {"changedEndBeat", hi}};
+}
+
+std::string StudioEngine::renderSnapshotRange(const std::string& xml, double startBeat, double endBeat,
+                                              const juce::File& outFile) {
+    if (xml.empty()) return "Transaction has no stored snapshot to render";
     auto parsed = juce::XmlDocument::parse(juce::String(xml));
-    if (!parsed) { error = "Transaction snapshot is not valid XML"; return {}; }
+    if (!parsed) return "Transaction snapshot is not valid XML";
     auto tree = juce::ValueTree::fromXml(*parsed);
-    if (!tree.isValid()) { error = "Transaction snapshot is not a valid edit"; return {}; }
-
+    if (!tree.isValid()) return "Transaction snapshot is not a valid edit";
     auto tempEdit = te::loadEditFromState(*engine_, tree, kStudioEditRole);
-    if (!tempEdit) { error = "Failed to load transaction snapshot"; return {}; }
+    if (!tempEdit) return "Failed to load transaction snapshot";
 
-    // Rehydrate sampler sounds for the temporary edit
     for (auto* track : te::getAudioTracks(*tempEdit)) {
         for (auto* p : track->pluginList.getPlugins()) {
             if (auto* sampler = dynamic_cast<te::SamplerPlugin*>(p)) {
@@ -2342,43 +2665,51 @@ juce::File StudioEngine::getTransactionAudio(const std::string& txId, bool befor
         }
     }
 
-    juce::File outFile = renderCacheDir_.getChildFile((beforeVersion ? "before_" : "after_") + txId + ".wav");
-    auto endTime = tempEdit->tempoSequence.toTime(te::BeatPosition::fromBeats(computeSessionLengthBeats()));
-    juce::BigInteger tracksToDo;
-    auto allTracks = te::getAllTracks(*tempEdit);
-    for (int i = 0; i < allTracks.size(); ++i) {
-        if (auto* at = dynamic_cast<te::AudioTrack*>(allTracks[i])) {
-            if (!at->isMuted(false)) tracksToDo.setBit(i);
-        }
-    }
-    if (tracksToDo.isZero()) {
-        writeSilentWav(outFile, endTime.inSeconds());
-    } else {
-        te::Renderer::Parameters params(*tempEdit);
-        params.destFile = outFile;
-        params.audioFormat = engine_->getAudioFileFormatManager().getWavFormat();
-        params.bitDepth = 16;
-        params.sampleRateForAudio = 44100.0;
-        params.blockSizeForAudio = 512;
-        params.time = {te::TimePosition::fromSeconds(0.0), endTime};
-        params.tracksToDo = tracksToDo;
-        params.usePlugins = true;
-        params.useMasterPlugins = true;
-        params.canRenderInMono = false;
-        params.checkNodesForAudio = false;
+    // Render the snapshot through the same path as the live edit.
+    auto live = std::move(edit_);
+    edit_ = std::move(tempEdit);
+    auto error = renderEditRangeToFile(outFile, startBeat, endBeat);
+    edit_ = std::move(live);
+    return error;
+}
 
-        te::Renderer::renderToFile("Rendering A/B Snapshot", params);
-        if (!outFile.existsAsFile() || outFile.getSize() < 100) {
-            outFile.deleteFile();
-            error = std::string("Tracktion render failed for the ") + (beforeVersion ? "before" : "after")
-                  + " version of " + txId;
+juce::File StudioEngine::getTransactionAudio(const std::string& txId, bool beforeVersion) {
+    std::string error;
+    return getTransactionAudio(txId, beforeVersion, error);
+}
+
+juce::File StudioEngine::getTransactionAudio(const std::string& txId, bool beforeVersion, std::string& error,
+                                             const std::string& scope) {
+    const auto* tx = diffEngine_.findTransaction(txId);
+    if (!tx) { error = "Transaction not found: " + txId; return {}; }
+
+    if (scope == "passage") {
+        if (tx->audition.is_null() || tx->audition.value("scope", "") == "none") {
+            error = "Transaction " + txId + " has no audition passage";
             return {};
         }
+        juce::File f(beforeVersion ? tx->beforePassagePath : tx->afterPassagePath);
+        if (f.existsAsFile()) return f;
+        auto out = renderCacheDir_.getChildFile((beforeVersion ? "before_passage_" : "after_passage_") + txId + ".wav");
+        error = renderSnapshotRange(beforeVersion ? tx->beforeEditXml : tx->afterEditXml,
+                                    tx->audition["startBeat"], tx->audition["endBeat"], out);
+        return error.empty() ? out : juce::File();
     }
 
+    std::string path = beforeVersion ? tx->beforeAudioPath : tx->afterAudioPath;
+    if (!path.empty()) {
+        juce::File f(path);
+        if (f.existsAsFile()) return f;
+    }
+    // Full song, rendered on demand from the stored snapshot. Both versions cover the
+    // same beat range (to the longer version's end) so they align in song time.
+    double songEnd = tx->audition.is_object() ? tx->audition.value("songEndBeat", 0.0) : 0.0;
+    juce::File outFile = renderCacheDir_.getChildFile((beforeVersion ? "before_" : "after_") + txId + ".wav");
+    error = renderSnapshotRange(beforeVersion ? tx->beforeEditXml : tx->afterEditXml, 0.0,
+                                songEnd > 0.0 ? songEnd : -1.0, outFile);
+    if (!error.empty()) return {};
     if (beforeVersion) diffEngine_.setBeforeAudioPath(txId, outFile.getFullPathName().toStdString());
     else diffEngine_.setAfterAudioPath(txId, outFile.getFullPathName().toStdString());
-
     return outFile;
 }
 

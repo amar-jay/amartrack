@@ -25,6 +25,7 @@ struct InvalidRequest : std::invalid_argument {
 
 const std::map<std::string, std::vector<FieldSpec>>& requestSchemas();
 const std::vector<FieldSpec>& noteSchema();
+const std::vector<FieldSpec>& automationPointSchema();
 
 // Throws InvalidRequest when body has unknown or mistyped fields for the named schema.
 void validateRequest(const std::string& schemaName, const json& body);

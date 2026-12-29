@@ -290,3 +290,27 @@ test('call --dry-run sends the dry-run header and operations --schema attaches e
   assert.deepEqual(ops.operations.find((o: { name: string }) => o.name === 'updateClip').fields.properties, { gainDb: { type: 'number' } });
   assert.deepEqual(ops.note, { type: 'object' });
 });
+
+test('automation, compact, collect and passage audio reach the right engine routes', async t => {
+  const seen: { method?: string; url?: string; compact?: string; body?: unknown }[] = [];
+  const url = await mockEngine(t, async (request, response) => {
+    let body = '';
+    for await (const chunk of request) body += chunk;
+    seen.push({ method: request.method, url: request.url, compact: request.headers['x-amartrack-compact'] as string | undefined, body: body ? JSON.parse(body) : undefined });
+    if (request.url?.startsWith('/api/audio/')) {
+      response.setHeader('Content-Type', 'audio/wav');
+      return response.end(pcmWav(0, 0.5));
+    }
+    sendJson(response, { ok: true, revision: 5 });
+  });
+  const lane = JSON.stringify(['trk', { target: 'pan', points: [{ beat: 0, value: -1 }, { beat: 8, value: 1, curve: 0.3 }] }]);
+  assert.equal((await cli(url, 'call', 'setAutomation', lane, '--compact')).code, 0);
+  assert.equal((await cli(url, 'collect', '--zip')).code, 0);
+  const file = join(await temporaryDirectory(t), 'p.wav');
+  assert.equal((await cli(url, 'render', file, '--transaction', 'tx1', '--version', 'after', '--scope', 'passage')).code, 0);
+  assert.deepEqual(seen, [
+    { method: 'PUT', url: '/api/tracks/trk/automation', compact: '1', body: { target: 'pan', points: [{ beat: 0, value: -1 }, { beat: 8, value: 1, curve: 0.3 }], actor: 'agent' } },
+    { method: 'POST', url: '/api/session/collect', compact: undefined, body: { zip: true } },
+    { method: 'GET', url: '/api/audio/transactions/tx1/after?scope=passage', compact: undefined, body: undefined },
+  ]);
+});

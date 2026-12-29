@@ -134,6 +134,22 @@ public:
     json transposeClip(const std::string& clipId, int semitones,
                        const std::string& actor = "musician");
 
+    // Automation. Targets: "volume" (dB), "pan" (-1..1), "plugin/<pluginId>/<paramId>"
+    // (the parameter's own range). Points are {beat, value, curve -1..1}; setAutomation
+    // replaces the lane (an empty array clears it).
+    json getAutomation(const std::string& trackId) const;
+    json setAutomation(const std::string& trackId, const std::string& target, const json& points,
+                       const std::string& actor = "musician");
+
+    // Bounce: render a range (optionally some tracks) to a new WAV asset in
+    // assets/audio/bounces with a provenance sidecar; optionally place it on a track.
+    json bounce(double startBeat, double endBeat, const std::vector<std::string>& trackIds,
+                const std::string& name, const std::string& targetTrackId, double placeAtBeat,
+                const std::string& actor = "musician");
+    // Collect: copy the edit and every referenced media file into a relocatable
+    // bundle with relative paths and a manifest; verifies the result; optional zip.
+    json collectProject(const std::string& directory, bool zip);
+
     // Plugins & FX
     json addPlugin(const std::string& trackId, const std::string& pluginType,
                    const std::string& actor = "musician");
@@ -176,6 +192,17 @@ public:
 
 private:
     json buildTemplate(const std::string& templateName);
+    json computeAuditionRange(const json& before, const json& after) const;
+    std::string renderSnapshotRange(const std::string& xml, double startBeat, double endBeat, const juce::File& outFile);
+    struct AutomationTarget {
+        std::string id, name, unit;
+        double min = 0.0, max = 1.0;
+        te::AutomatableParameter* param = nullptr;
+    };
+    std::vector<AutomationTarget> automationTargets(te::AudioTrack& track) const;
+    double automationToUser(const AutomationTarget& t, float raw) const;
+    float automationFromUser(const AutomationTarget& t, double value) const;
+    json serializeAutomation(te::AudioTrack& track, bool includeEmpty) const;
     // Applies clip fields (shared by updateClip and region import). Returns an error or "".
     std::string applyClipPatch(te::Clip& clip, const json& patch);
     juce::File reversedAsset(const juce::File& source, std::string& error);
@@ -211,7 +238,10 @@ public:
     // Custom renders use unique files; the caller may delete them after use.
     json renderRange(double startBeat, double endBeat, const std::vector<std::string>& onlyTrackIds,
                      juce::File& outFile);
-    juce::File getTransactionAudio(const std::string& txId, bool beforeVersion, std::string& error);
+    // scope "song" (default): full song, rendered on demand. "passage": the bars the
+    // transaction changed, described by the transaction's audition object.
+    juce::File getTransactionAudio(const std::string& txId, bool beforeVersion, std::string& error,
+                                   const std::string& scope = "song");
 private:
     void writeSilentWav(const juce::File& destFile, double durationSec) const;
 

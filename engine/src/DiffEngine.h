@@ -26,6 +26,10 @@ struct StoredTransaction {
     json afterMeta;
     std::string beforeAudioPath;
     std::string afterAudioPath;
+    // Passage-scoped A/B (grouped transactions). Null for single edits.
+    json audition = nullptr;
+    std::string beforePassagePath;
+    std::string afterPassagePath;
 };
 
 struct ActiveTransaction {
