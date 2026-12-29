@@ -276,6 +276,8 @@ function ReviewCard({ tx }: { tx: TransactionRecord }) {
   const accept = useStudioStore((s) => s.acceptTransaction);
   const revert = useStudioStore((s) => s.requestRevert);
   const stop = useStudioStore((s) => s.stop);
+  const cues = useStudioStore((s) => s.cues);
+  const answers = useMemo(() => cues.filter((c) => c.transactionIds?.includes(tx.id)), [cues, tx.id]);
   const now = useNow();
   const [open, setOpen] = useState(false);
   const focused = reviewTxId === tx.id;
@@ -302,6 +304,11 @@ function ReviewCard({ tx }: { tx: TransactionRecord }) {
               <div className="truncate text-[13px] font-semibold leading-5">{tx.title}</div>
               <div className="shrink-0 text-2xs text-faint">{timeAgo(tx.timestamp, now)}</div>
             </div>
+            {answers.length > 0 && (
+              <div className="mt-0.5 truncate text-2xs text-brand" title={answers.map((c) => c.text).join('\n')}>
+                Answers cue: {answers.map((c) => `“${c.text}”`).join(', ')}
+              </div>
+            )}
             {tx.prompt && <div className="mt-0.5 line-clamp-3 text-xs italic leading-4 text-subtle">“{tx.prompt}”</div>}
             <div className="mt-1 text-xs leading-4 text-fg/70">{tx.summary}</div>
           </div>

@@ -6,6 +6,7 @@ import { Clip, SessionState, Track } from '../../types';
 import { clipChangeMap, touchedRange, trackChangeMap } from '../../lib/diff';
 import { barRangeLabel, clamp, floorSnap, snapBeat } from '../../lib/format';
 import { cx } from '../kit/Button';
+import { dbToPos } from '../kit/Fader';
 import { TrackHeader, AddTrackButton } from './TrackHeader';
 import { ClipBlock } from './ClipBlock';
 
@@ -48,6 +49,11 @@ export function Arrangement() {
   const changes = useMemo(() => (showDiff ? clipChangeMap(reviewTx) : new Map()), [reviewTx, showDiff]);
   const trackChanges = useMemo(() => (showDiff ? trackChangeMap(reviewTx) : new Map()), [reviewTx, showDiff]);
   const reviewRange = useMemo(() => (showDiff ? touchedRange(reviewTx, session) : null), [reviewTx, session, showDiff]);
+  // The bars the review card's A/B plays (passage renders), bar-aligned with lead-in and tail.
+  const auditionRange = useMemo(() => {
+    const a = showDiff ? reviewTx?.audition : null;
+    return a && a.scope === 'passage' ? { start: a.startBeat, end: a.endBeat } : null;
+  }, [reviewTx, showDiff]);
 
   useLayoutEffect(() => {
     const el = scroller.current;
@@ -133,7 +139,7 @@ export function Arrangement() {
             </div>
             <AddTrackButton />
           </div>
-          <Ruler session={session} ppb={ppb} width={laneW} reviewRange={reviewRange} />
+          <Ruler session={session} ppb={ppb} width={laneW} reviewRange={reviewRange} auditionRange={auditionRange} />
         </div>
 
         {/* Tracks */}
@@ -150,6 +156,7 @@ export function Arrangement() {
               height={laneH}
               changes={changes}
               reviewRange={reviewRange}
+              auditionRange={auditionRange}
             />
           </div>
         ))}
@@ -222,9 +229,10 @@ interface LaneProps {
   height: number;
   changes: Map<string, 'added' | 'modified'>;
   reviewRange: { start: number; end: number } | null;
+  auditionRange: { start: number; end: number } | null;
 }
 
-const TrackLane = memo(function TrackLane({ track, session, ppb, width, height, changes, reviewRange }: LaneProps) {
+const TrackLane = memo(function TrackLane({ track, session, ppb, width, height, changes, reviewRange, auditionRange }: LaneProps) {
   const selectedTrackId = useStudioStore((s) => s.selectedTrackId);
   const addMidiClip = useStudioStore((s) => s.addMidiClip);
   const upload = useStudioStore((s) => s.uploadAudioFile);
@@ -349,6 +357,12 @@ const TrackLane = memo(function TrackLane({ track, session, ppb, width, height, 
           style={{ left: session.loopStartBeat * ppb, width: (session.loopEndBeat - session.loopStartBeat) * ppb }}
         />
       )}
+      {auditionRange && (
+        <div
+          className="pointer-events-none absolute inset-y-0 border-x border-dashed border-agent/30"
+          style={{ left: auditionRange.start * ppb, width: (auditionRange.end - auditionRange.start) * ppb }}
+        />
+      )}
       {reviewRange && (
         <div
           className="pointer-events-none absolute inset-y-0 bg-agent/[0.05]"
@@ -374,6 +388,7 @@ const TrackLane = memo(function TrackLane({ track, session, ppb, width, height, 
       {track.clips.map((c: Clip) => (
         <ClipBlock key={c.id} clip={c} track={track} ppb={ppb} height={height} bpb={bpb} change={changes.get(c.id)} snapFn={arrangementSnap} />
       ))}
+      <AutomationOverlay track={track} ppb={ppb} width={width} height={height} />
       <input
         ref={file}
         type="file"
@@ -389,14 +404,48 @@ const TrackLane = memo(function TrackLane({ track, session, ppb, width, height, 
   );
 });
 
+/** Read-only automation curves written by the agent (volume, pan, sends, plugin parameters). */
+function AutomationOverlay({ track, ppb, width, height }: { track: Track; ppb: number; width: number; height: number }) {
+  const lanes = track.automation ?? [];
+  if (!lanes.length) return null;
+  const pad = 6;
+  const y = (lane: NonNullable<Track['automation']>[number], v: number) => {
+    const norm = lane.unit === 'dB' ? dbToPos(v) : (v - lane.min) / Math.max(1e-9, lane.max - lane.min);
+    return pad + (1 - Math.min(1, Math.max(0, norm))) * (height - 2 * pad);
+  };
+  return (
+    <svg className="pointer-events-none absolute inset-0 z-[3]" width={width} height={height}>
+      {lanes.map((lane, i) => {
+        if (!lane.points.length) return null;
+        const pts = lane.points.map((p) => `${p.beat * ppb},${y(lane, p.value)}`);
+        const first = lane.points[0], last = lane.points[lane.points.length - 1];
+        const d = `M0,${y(lane, first.value)} L${pts.join(' L')} L${width},${y(lane, last.value)}`;
+        const hue = i === 0 ? 'rgb(var(--agent))' : `rgb(var(--fg) / ${0.55 - i * 0.1})`;
+        return (
+          <g key={lane.target}>
+            <path d={d} fill="none" stroke={hue} strokeWidth={1.5} strokeOpacity={0.8} />
+            {lane.points.map((p, k) => (
+              <circle key={k} cx={p.beat * ppb} cy={y(lane, p.value)} r={2.5} fill={hue} />
+            ))}
+            <text x={first.beat * ppb + 5} y={y(lane, first.value) - 4} fontSize={9} fill={hue}>
+              {lane.name}
+            </text>
+          </g>
+        );
+      })}
+    </svg>
+  );
+}
+
 interface RulerProps {
   session: SessionState;
   ppb: number;
   width: number;
   reviewRange: { start: number; end: number } | null;
+  auditionRange: { start: number; end: number } | null;
 }
 
-function Ruler({ session, ppb, width, reviewRange }: RulerProps) {
+function Ruler({ session, ppb, width, reviewRange, auditionRange }: RulerProps) {
   const seek = useStudioStore((s) => s.seek);
   const setLoop = useStudioStore((s) => s.setLoop);
   const openMenu = useStudioStore((s) => s.openContextMenu);
@@ -575,6 +624,13 @@ function Ruler({ session, ppb, width, reviewRange }: RulerProps) {
               ))}
           </div>
         ))}
+        {auditionRange && (
+          <div
+            className="absolute bottom-[4px] h-[5px] rounded-sm border-x border-t border-agent/50"
+            style={{ left: auditionRange.start * ppb, width: (auditionRange.end - auditionRange.start) * ppb }}
+            title={`A/B plays ${barRangeLabel(auditionRange.start, auditionRange.end, Math.max(1, session.timeSigNumerator))}`}
+          />
+        )}
         {reviewRange && (
           <div
             className="pointer-events-none absolute bottom-0 h-[3px] rounded-full bg-agent shadow-[0_0_10px_rgb(var(--agent)/0.7)]"

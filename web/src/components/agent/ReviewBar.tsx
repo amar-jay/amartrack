@@ -45,6 +45,11 @@ export function ReviewBar() {
           <div className="truncate text-2xs leading-3 text-faint">
             {pending ? 'Reviewing' : tx.status === 'reverted' ? 'Reverted' : 'Kept'}
             {range ? ` · ${barRangeLabel(range.start, range.end, session.timeSigNumerator)}` : ''}
+            {tx.audition?.scope === 'passage'
+              ? ` · A/B ${barRangeLabel(tx.audition.startBeat, tx.audition.endBeat, session.timeSigNumerator)}`
+              : tx.audition?.scope === 'song'
+                ? ' · A/B whole song'
+                : ''}
           </div>
         </div>
         <div className="flex items-center rounded-lg bg-sunken p-0.5">

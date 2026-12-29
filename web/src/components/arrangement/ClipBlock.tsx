@@ -1,5 +1,5 @@
 import { memo, useEffect, useMemo, useRef, useState, PointerEvent as ReactPointerEvent } from 'react';
-import { Clipboard, Copy, Pencil, Scissors, Trash2, Volume2, VolumeX } from 'lucide-react';
+import { Clipboard, Copy, Pencil, Repeat2, Scissors, Trash2, Undo2, Volume2, VolumeX } from 'lucide-react';
 import { useStudioStore } from '../../store/studioStore';
 import { useSettings } from '../../store/settingsStore';
 import { Clip, Track } from '../../types';
@@ -111,6 +111,12 @@ export const ClipBlock = memo(function ClipBlock({ clip, track, ppb, height, bpb
         icon: clip.muted ? <Volume2 size={13} /> : <VolumeX size={13} />,
         onSelect: () => void updateClip(clip.id, { muted: !clip.muted }),
       },
+      ...(clip.tuned
+        ? [{ label: 'Restore original take (remove tuning)', icon: <Undo2 size={13} />, onSelect: () => void updateClip(clip.id, { tune: false }) }]
+        : []),
+      ...(clip.reversed
+        ? [{ label: 'Play forwards (remove reverse)', icon: <Repeat2 size={13} />, onSelect: () => void updateClip(clip.id, { reverse: false }) }]
+        : []),
       { separator: true },
       {
         label: 'Copy reference for agent',
@@ -127,6 +133,21 @@ export const ClipBlock = memo(function ClipBlock({ clip, track, ppb, height, bpb
 
   const agentRing =
     change ? 'outline outline-[1.5px] outline-offset-0 outline-agent' : '';
+
+  // What the agent did to this take, so the musician can see it and undo it.
+  const printed = clip.type === 'audio' && /[\\/]bounces[\\/]/.test(clip.sourceFile ?? '');
+  const badges = [
+    clip.tuned && { key: 'tuned', label: 'TUNED' },
+    clip.reversed && { key: 'rev', label: 'REV' },
+    printed && { key: 'print', label: 'PRINT' },
+  ].filter(Boolean) as { key: string; label: string }[];
+  const tuneSummary = clip.tune?.corrections?.length
+    ? '\nTuned: ' +
+      clip.tune.corrections
+        .map((c) => `${c.from}${c.fromCents >= 0 ? '+' : ''}${c.fromCents}c → ${c.to}${c.listed ? ' (asked)' : ''}`)
+        .join(', ')
+    : '';
+  const tooltip = `${clip.name}${clip.muted ? ' (muted)' : ''}${tuneSummary}${clip.reversed ? '\nReversed (original kept)' : ''}${printed ? '\nPrinted (bounced) audio' : ''}`;
 
   return (
     <div
@@ -155,7 +176,7 @@ export const ClipBlock = memo(function ClipBlock({ clip, track, ppb, height, bpb
         selectClip(clip.id, { openEditor: true });
       }}
       onContextMenu={onContext}
-      title={`${clip.name}${clip.muted ? ' (muted)' : ''}`}
+      title={tooltip}
     >
       <div
         className="flex shrink-0 items-center gap-1 px-1.5"
@@ -163,6 +184,15 @@ export const ClipBlock = memo(function ClipBlock({ clip, track, ppb, height, bpb
       >
         {clip.muted && <VolumeX size={10} className="shrink-0 text-fg/80" />}
         <span className="min-w-0 flex-1 truncate text-2xs font-semibold text-fg">{width > 28 ? clip.name : ''}</span>
+        {width > 70 &&
+          badges.map((b) => (
+            <span
+              key={b.key}
+              className="shrink-0 rounded-[3px] border border-fg/30 px-1 font-mono text-[9px] font-bold leading-[11px] text-fg/80"
+            >
+              {b.label}
+            </span>
+          ))}
         {change && width > 60 && (
           <span className="shrink-0 rounded-[3px] bg-agent px-1 font-mono text-[9px] font-bold leading-[13px] text-on-brand">
             {change === 'added' ? 'NEW' : 'EDIT'}

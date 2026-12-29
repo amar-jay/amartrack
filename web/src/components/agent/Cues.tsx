@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Check, Eye, MapPin, Mic, Square, Trash2, Waves, X } from 'lucide-react';
+import { Bot, Check, Eye, MapPin, Mic, Square, Trash2, Waves, X } from 'lucide-react';
 import { Cue, useStudioStore } from '../../store/studioStore';
 import { barRangeLabel, timeAgo } from '../../lib/format';
 import { Button, cx, IconButton } from '../kit/Button';
@@ -24,6 +24,8 @@ export function CueList() {
   const session = useStudioStore((s) => s.session);
   const del = useStudioStore((s) => s.deleteCue);
   const seek = useStudioStore((s) => s.seek);
+  const history = useStudioStore((s) => s.history);
+  const focusReview = useStudioStore((s) => s.focusReview);
   const [filter, setFilter] = useState<'active' | 'done'>('active');
   const bpb = session?.timeSigNumerator ?? 4;
   const name = (id: string) => session?.tracks.find((t) => t.id === id)?.name;
@@ -75,6 +77,28 @@ export function CueList() {
                     {cueWhere(c, name, bpb)}
                   </button>
                   {c.agentNote && <div className="mt-1.5 rounded-md bg-agent/10 px-2 py-1 text-xs text-agent">{c.agentNote}</div>}
+                  {(c.transactionIds ?? []).length > 0 && (
+                    <div className="mt-1.5 flex flex-wrap gap-1">
+                      {(c.transactionIds ?? []).map((id) => {
+                        const tx = history.find((h) => h.id === id);
+                        return (
+                          <button
+                            key={id}
+                            className={cx(
+                              'flex max-w-full items-center gap-1 rounded-md border border-agent/30 px-1.5 py-0.5 text-2xs hover:bg-agent/10',
+                              tx?.status === 'reverted' ? 'text-faint line-through' : 'text-agent'
+                            )}
+                            title={tx ? `Open “${tx.title}” to audition and keep or revert` : 'This change is no longer in the review history'}
+                            disabled={!tx}
+                            onClick={() => focusReview(id)}
+                          >
+                            <Bot size={10} className="shrink-0" />
+                            <span className="truncate">{tx?.title ?? id}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
                   <div className={cx('mt-1.5 flex items-center gap-1.5 text-2xs', st.cls)}>
                     {st.icon}
                     {st.label}

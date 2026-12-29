@@ -60,6 +60,8 @@ export interface Cue {
   createdAt: string;
   updatedAt: string;
   agentNote?: string;
+  /** Changes the agent made for this cue (cue-done --transaction). */
+  transactionIds?: string[];
 }
 
 /** A spot the musician marked: a range on one track, or on the whole song when trackId is null. */
