@@ -1,5 +1,6 @@
 #include "SynthPresets.h"
 #include "DrumKitGenerator.h"
+#include "DeEsser.h"
 
 namespace amartrack {
 
@@ -251,6 +252,8 @@ te::Plugin::Ptr SynthPresets::addEffectPlugin(te::AudioTrack& track, const std::
         xmlType = te::PitchShiftPlugin::xmlTypeName;
     } else if (pluginType == "impulse_response" || pluginType == "convolution") {
         xmlType = te::ImpulseResponsePlugin::xmlTypeName;
+    } else if (pluginType == "deesser" || pluginType == "de_esser") {
+        xmlType = amartrack::DeEsserPlugin::xmlTypeName;
     } else {
         return nullptr;
     }

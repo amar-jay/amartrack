@@ -6,6 +6,25 @@ import { analyzeWav } from './audio.js';
 import { CueClient, cueBrief, type Cue } from './cues.js';
 import type { AutomationLane, AutomationPoint, SessionState } from '../types.js';
 
+export interface PitchNote {
+  startBeat: number; endBeat: number; startSeconds: number; endSeconds: number;
+  midi: number; note: string; cents: number; centsSpread: number;
+  inKey: boolean; keyNote: string; centsFromKeyNote: number;
+}
+
+export interface PitchReport {
+  summary: { voicedSeconds: number; notes: number; medianAbsCents: number; framesWithin20CentsPct: number;
+    medianAbsCentsFromKey: number; notesOutOfKey: number; key: string };
+  notes: PitchNote[];
+  contour: [number, number | null][];
+}
+
+export interface SibilanceReport {
+  events: { startBeat: number; endBeat: number; peakHighBandDb: number }[];
+  count: number;
+  loudestHighBandDb: number | null;
+}
+
 export interface BeatRange {
   startBeat?: number;
   endBeat?: number;
@@ -288,6 +307,21 @@ export class Amartrack extends EngineClient {
    */
   addSend(trackId: string, busTrackId: string, options: { levelDb?: number; preFader?: boolean } = {}, actor = 'agent') {
     return this.send<SessionResult & { plugin: Record<string, unknown> }>(`/api/tracks/${routePart(trackId)}/sends`, 'POST', { busTrackId, ...options, actor });
+  }
+
+  /**
+   * Pitch and sibilance read-out. clipId analyses the clip's source audio (before effects);
+   * trackId renders the track range (after effects). Beats are absolute arrangement beats.
+   */
+  analyzePitch({ clipId, trackId, startBeat, endBeat }: Selection) {
+    if (!clipId && !trackId) throw new Error('Give a clipId or a trackId');
+    validateBeatRange({ startBeat, endBeat });
+    const query = new URLSearchParams();
+    if (clipId) query.set('clipId', clipId);
+    if (trackId) query.set('trackId', trackId);
+    if (startBeat !== undefined) query.set('startBeat', String(startBeat));
+    if (endBeat !== undefined) query.set('endBeat', String(endBeat));
+    return this.send<{ ok: boolean; source: Record<string, unknown>; pitch: PitchReport; sibilance: SibilanceReport }>(`/api/analysis/pitch?${query}`);
   }
 
   /** Automation lanes and every automatable target on a track (volume, pan, plugin parameters). */

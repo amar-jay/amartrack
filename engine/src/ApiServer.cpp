@@ -615,6 +615,19 @@ void ApiServer::registerRoutes() {
     });
 
     // Audio Rendering, A/B Audition, Note Preview & Master WAV Export
+    // Pitch and sibilance analysis (read-only)
+    server_->Get("/api/analysis/pitch", [this](const httplib::Request& req, httplib::Response& res) {
+        auto num = [&](const char* key, double fallback) {
+            if (!req.has_param(key)) return fallback;
+            try { return std::stod(req.get_param_value(key)); } catch (...) { throw InvalidRequest(std::string(key) + " must be a number"); }
+        };
+        std::string trackId = req.get_param_value("trackId"), clipId = req.get_param_value("clipId");
+        double startBeat = num("startBeat", 0.0), endBeat = num("endBeat", -1.0);
+        sendResult(res, runOnEngine([this, trackId, clipId, startBeat, endBeat] {
+            return engine_.analyzeAudio(trackId, clipId, startBeat, endBeat);
+        }));
+    });
+
     // Sends to bus tracks
     server_->Post(R"(/api/tracks/([^/]+)/sends)", [this](const httplib::Request& req, httplib::Response& res) {
         std::string tid = req.matches[1];

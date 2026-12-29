@@ -55,7 +55,7 @@ The `operations` command lists supported method names and their ordered argument
 
 ### Effects
 
-`addPlugin TRACK_ID TYPE` inserts an effect before the track's fader. Types: `eq`, `compressor`, `reverb`, `delay`, `chorus`, `phaser`, `lowpass`, `highpass`, `pitchshift`, `impulse_response`, and the preset `vocal_chain`. Each plugin's `parameters` (with `id`, `min`, `max`, current `value` and `label`) appear on the track; set them with `updatePlugin` and automate them with `setAutomation` (`plugin/<pluginId>/<paramId>`). Unknown parameter IDs are rejected with the list of valid ones.
+`addPlugin TRACK_ID TYPE` inserts an effect before the track's fader. Types: `eq`, `compressor`, `reverb`, `delay`, `chorus`, `phaser`, `lowpass`, `highpass`, `pitchshift`, `impulse_response`, `deesser`, and the preset `vocal_chain`. Each plugin's `parameters` (with `id`, `min`, `max`, current `value` and `label`) appear on the track; set them with `updatePlugin` and automate them with `setAutomation` (`plugin/<pluginId>/<paramId>`). Unknown parameter IDs are rejected with the list of valid ones.
 
 ```sh
 npm run --silent cli -- call addPlugin '["VOX_ID","vocal_chain"]'
@@ -65,7 +65,7 @@ npm run --silent cli -- call updatePlugin '["VOX_DOUBLE_ID","PLUGIN_ID",{"parame
 npm run --silent cli -- call updatePlugin '["VOX_ID","REVERB_ID",{"impulseResponse":"hall"}]'
 ```
 
-- `vocal_chain` adds, in order: a high-pass at 90 Hz, a compressor (3:1 at -18 dB, 8 ms attack, 120 ms release, +4 dB makeup), an EQ (−2.5 dB low shelf at 250 Hz, +2.5 dB at 3.2 kHz, +2 dB high shelf at 11 kHz) and a plate convolution reverb at 18% mix. The response lists the four plugins so you can tune them. There is no de-esser or pitch correction yet.
+- `vocal_chain` adds, in order: a high-pass at 90 Hz, a compressor (3:1 at -18 dB, 8 ms attack, 120 ms release, +4 dB makeup), an EQ (−2.5 dB low shelf at 250 Hz, +2.5 dB at 3.2 kHz, +2 dB high shelf at 11 kHz), a de-esser (6.5 kHz, -28 dB, up to 8 dB) and a plate convolution reverb at 18% mix. The response lists the five plugins so you can tune them. There is no pitch correction yet.
 - `highpass` is the filter plugin in high-pass mode (100 Hz by default). Filter plugins report `mode`; switch with `{"mode":"lowpass"|"highpass"}`.
 - `pitchshift` transposes the track's audio (`semitones up`, -12..12-ish range from its parameters) using SoundTouch. Duplicate a vocal to another track and shift it for octave or harmony doubles; for one clip, `pitchSemitones` on the clip also works.
 - `impulse_response` is a convolution reverb. It starts with the generated `room` impulse; `{"impulseResponse": "room" | "plate" | "hall"}` swaps in another generated impulse, or pass an absolute engine path to a WAV impulse. The impulse is stored inside the session. Parameters: `mix` (0 dry … 1 wet), `gain`, low/high cut and filter Q.
@@ -184,6 +184,26 @@ npm run --silent cli -- stems ./stems --start 8 --end 16
 ```
 
 `stats` contains `durationSeconds`, `peakDbfs`, `rmsDbfs`, `clippedSamples` (samples at full scale), `silent` (whole file below -60 dBFS), `leadingSilenceSeconds`, `trailingSilenceSeconds`, and `windowRmsDbfs`, the RMS of each `--window` seconds (default 1) to show the level over time. `-144` stands for digital silence. `--track` renders only those tracks, including muted ones. Without it, the mix honours mute and solo. `stems` writes one WAV per track to the directory. A render that fails returns `render_failed`; it never returns a silent file in place of audio. In scripts, use `studio.renderWav(path, { startBeat, endBeat, trackIds, windowSeconds })` and `studio.renderStems(dir, options)`.
+
+### Pitch and sibilance
+
+`pitch` reads the pitch of a monophonic part (a vocal, a lead line) and finds sibilance, so you can check intonation and the de-esser with numbers as well as by ear:
+
+```sh
+npm run --silent cli -- pitch --clip VOCAL_CLIP_ID                  # the clip's source audio, before effects
+npm run --silent cli -- pitch --track VOX_ID --start 32 --end 48    # the rendered track, after its effects
+```
+
+- `pitch.notes`: sung notes (at least 60 ms) with `startBeat`/`endBeat` (absolute beats), `note` (e.g. `A3`), `cents` (median offset from that semitone; + is sharp), `centsSpread` (interquartile spread: wobble or vibrato), `inKey`, and `keyNote`/`centsFromKeyNote` relative to the session key.
+- `pitch.summary`: `medianAbsCents`, `framesWithin20CentsPct`, `medianAbsCentsFromKey`, `notesOutOfKey`, `voicedSeconds`, `key`.
+- `pitch.contour`: `[beat, midi]` every 50 ms, with `null` where unvoiced. Fractional MIDI: 57.25 is A3 25 cents sharp.
+- `sibilance.events`: `{startBeat, endBeat, peakHighBandDb}` where energy above 5 kHz dominates a loud signal; `count` and `loudestHighBandDb` summarise. Compare before and after a de-esser on the track render.
+
+Tracking is YIN, for one voice at a time from 70 Hz to 1 kHz; chords and dense mixes give unreliable notes. The clip form is the most accurate for intonation. At most 10 minutes per call.
+
+### De-esser
+
+`addPlugin TRACK_ID deesser` adds a split-band de-esser: a 4th-order crossover at `frequency` (3–12 kHz, default 6.5 kHz) and gain reduction on the band above it only, driven by that band's level over `threshold` (dB, default -28) at 4:1, limited to `range` (dB, default 8). With `range` 0 it is transparent. `vocal_chain` includes one after the EQ. Find the sibilant frequency and threshold from `pitch` sibilance events on the track render; aim to lower `peakHighBandDb` by 4–8 dB without dulling the voice.
 
 ## Review and save
 

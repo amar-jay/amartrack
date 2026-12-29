@@ -155,6 +155,10 @@ public:
     json addSend(const std::string& trackId, const std::string& busTrackId, double levelDb, bool preFader,
                  const std::string& actor = "musician");
 
+    // Pitch (YIN) and sibilance read-out for a clip's source region (clipId) or a
+    // rendered track range (trackId). Beats in the result are absolute arrangement beats.
+    json analyzeAudio(const std::string& trackId, const std::string& clipId, double startBeat, double endBeat);
+
     // Plugins & FX
     json addPlugin(const std::string& trackId, const std::string& pluginType,
                    const std::string& actor = "musician");

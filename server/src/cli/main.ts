@@ -26,6 +26,8 @@ Commands
                                        --dry-run validates and simulates without changing the session
                                        --compact returns {ok, revision, …} instead of the full session
   automation TRACK_ID                  Automation lanes and every automatable target on a track
+  pitch (--clip ID | --track ID) [beat range]
+                                       Pitch read-out (notes, cents, key) and sibilance events
   collect [ENGINE_DIR] [--zip]         Bundle the session and its media into a portable directory
   run FILE.mjs [-- SCRIPT_ARGS...]      Run a JavaScript module with the scripting SDK
   cues [--all]                         List the musician's open cues (marks, notes, samples)
@@ -206,6 +208,7 @@ async function execute(argv: string[]) {
       break;
     case 'history': check(0); result = await studio.getHistory(); break;
     case 'automation': check(1); result = await studio.getAutomation(args[0]); break;
+    case 'pitch': check(0, 0, ['clip', 'track', 'start', 'end']); result = await studio.analyzePitch(selection); break;
     case 'collect': check(0, 1, ['zip']); result = await studio.collectProject({ ...(args[0] ? { directory: args[0] } : {}), zip: !!values.zip }); break;
     case 'accept': check(1); result = await studio.acceptTransaction(args[0]); break;
     case 'revert': check(1, 1, ['dry-run']); studio.dryRun = !!values['dry-run']; result = await studio.revertTransaction(args[0]); break;

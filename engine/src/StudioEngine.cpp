@@ -1,6 +1,8 @@
 #include "StudioEngine.h"
 #include "DrumKitGenerator.h"
 #include "SynthPresets.h"
+#include "DeEsser.h"
+#include "PitchAnalysis.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -141,6 +143,7 @@ StudioEngine::StudioEngine(const juce::File& workspaceDir)
     // Not in Tracktion's default built-ins; needed for convolution reverb (and to load
     // sessions that use it).
     engine_->getPluginManager().createBuiltInType<te::ImpulseResponsePlugin>();
+    engine_->getPluginManager().createBuiltInType<DeEsserPlugin>();
 
     // Pre-generate studio drum kit WAVs so first track creation is instantaneous
     DrumKitGenerator::ensureDrumKit(drumKitDir_, "lofi");
@@ -256,6 +259,7 @@ json StudioEngine::serializePlugin(te::Plugin& plugin) const {
     else if (ptype == te::PitchShiftPlugin::xmlTypeName) friendlyType = "pitchshift";
     else if (ptype == te::ImpulseResponsePlugin::xmlTypeName) friendlyType = "impulse_response";
     else if (ptype == te::AuxSendPlugin::xmlTypeName) friendlyType = "send";
+    else if (ptype == DeEsserPlugin::xmlTypeName) friendlyType = "deesser";
 
     json params = json::array();
     auto autoParams = plugin.getAutomatableParameters();
@@ -2471,8 +2475,9 @@ json StudioEngine::addVocalChain(te::AudioTrack& track) {
     auto* hp = add("highpass");
     auto* comp = add("compressor");
     auto* eq = add("eq");
+    auto* deess = add("deesser");
     auto* verb = add("impulse_response");
-    if (!hp || !comp || !eq || !verb) return {{"ok", false}, {"error", "Could not create the vocal chain"}};
+    if (!hp || !comp || !eq || !deess || !verb) return {{"ok", false}, {"error", "Could not create the vocal chain"}};
 
     set(*hp, "frequency", 90.0f);
     set(*comp, "threshold", juce::Decibels::decibelsToGain(-18.0f));
@@ -2490,10 +2495,78 @@ json StudioEngine::addVocalChain(te::AudioTrack& track) {
     if (!error.empty()) return {{"ok", false}, {"error", error}};
     set(*verb, "mix", 0.18f);
 
-    for (auto* p : {hp, comp, eq, verb}) added.push_back(serializePlugin(*p));
+    for (auto* p : {hp, comp, eq, deess, verb}) added.push_back(serializePlugin(*p));
     return {{"ok", true}, {"plugins", added},
-            {"note", "highpass 90 Hz → compressor 3:1 at -18 dB → EQ (−2.5 dB @250 Hz, +2.5 dB @3.2 kHz, +2 dB air) → plate reverb 18% mix. "
-                     "Tune with updatePlugin; there is no de-esser yet."}};
+            {"note", "highpass 90 Hz → compressor 3:1 at -18 dB → EQ (−2.5 dB @250 Hz, +2.5 dB @3.2 kHz, +2 dB air) → "
+                     "de-esser (6.5 kHz, -28 dB, up to 8 dB) → plate reverb 18% mix. Tune with updatePlugin."}};
+}
+
+// =============================================================================
+// Pitch and sibilance analysis
+// =============================================================================
+
+json StudioEngine::analyzeAudio(const std::string& trackId, const std::string& clipId, double startBeat, double endBeat) {
+    juce::AudioBuffer<float> audio;
+    double sr = 44100.0;
+    BeatMap beats;
+    json source;
+    juce::AudioFormatManager fm;
+    fm.registerBasicFormats();
+
+    if (!clipId.empty()) {
+        te::AudioTrack* track = nullptr;
+        auto* clip = findClipById(clipId, &track);
+        if (!clip) return {{"ok", false}, {"error", "Clip not found: " + clipId}};
+        auto* wave = dynamic_cast<te::WaveAudioClip*>(clip);
+        if (!wave) return {{"ok", false}, {"code", "invalid_argument"}, {"error", "Pitch analysis needs an audio clip; MIDI notes are already exact"}};
+        auto pos = clip->getPosition();
+        double speed = wave->getSpeedRatio();
+        double clipStart = pos.getStart().inSeconds(), clipEnd = pos.getEnd().inSeconds();
+        // Restrict to the requested beat range (timeline seconds), then map to source seconds.
+        double t0 = clipStart, t1 = clipEnd;
+        if (startBeat > 0) t0 = std::max(t0, edit_->tempoSequence.toTime(te::BeatPosition::fromBeats(startBeat)).inSeconds());
+        if (endBeat > 0) t1 = std::min(t1, edit_->tempoSequence.toTime(te::BeatPosition::fromBeats(endBeat)).inSeconds());
+        if (t1 <= t0) return {{"ok", false}, {"code", "invalid_argument"}, {"error", "The range does not overlap the clip"}};
+        std::unique_ptr<juce::AudioFormatReader> reader(fm.createReaderFor(wave->getOriginalFile()));
+        if (!reader) return {{"ok", false}, {"error", "Cannot read clip audio"}};
+        sr = reader->sampleRate;
+        double srcStart = pos.getOffset().inSeconds() + (t0 - clipStart) * speed;
+        auto first = static_cast<juce::int64>(srcStart * sr);
+        int len = static_cast<int>(std::min<juce::int64>(static_cast<juce::int64>((t1 - t0) * speed * sr),
+                                                         reader->lengthInSamples - first));
+        if (len <= 0) return {{"ok", false}, {"error", "Clip region is empty"}};
+        audio.setSize(static_cast<int>(std::min(2u, reader->numChannels)), len);
+        reader->read(&audio, 0, len, first, true, true);
+        auto* tempo = &edit_->tempoSequence;
+        beats.toBeat = [tempo, t0, speed](double t) { return tempo->toBeats(te::TimePosition::fromSeconds(t0 + t / speed)).inBeats(); };
+        source = {{"kind", "clip"}, {"clipId", clipId}, {"trackId", ensureTrackId(*track)},
+                  {"sourceFile", wave->getOriginalFile().getFullPathName().toStdString()},
+                  {"note", "Analysed from the clip's source audio, before effects and clip pitch changes"}};
+    } else {
+        if (trackId.empty()) return {{"ok", false}, {"code", "invalid_argument"}, {"error", "Give a clipId or a trackId"}};
+        juce::File out;
+        auto rendered = renderRange(startBeat, endBeat, {trackId}, out);
+        if (!rendered.value("ok", false)) return rendered;
+        std::unique_ptr<juce::AudioFormatReader> reader(fm.createReaderFor(out));
+        if (!reader) return {{"ok", false}, {"error", "Cannot read rendered audio"}};
+        sr = reader->sampleRate;
+        audio.setSize(static_cast<int>(std::min(2u, reader->numChannels)), static_cast<int>(reader->lengthInSamples));
+        reader->read(&audio, 0, audio.getNumSamples(), 0, true, true);
+        reader.reset();
+        if (rendered.value("temporary", false)) out.deleteFile();
+        double startSec = edit_->tempoSequence.toTime(te::BeatPosition::fromBeats(std::max(0.0, startBeat))).inSeconds();
+        auto* tempo = &edit_->tempoSequence;
+        beats.toBeat = [tempo, startSec](double t) { return tempo->toBeats(te::TimePosition::fromSeconds(startSec + t)).inBeats(); };
+        source = {{"kind", "track"}, {"trackId", trackId}, {"note", "Analysed from the rendered track, after its effects"}};
+    }
+
+    if (audio.getNumSamples() > static_cast<int>(sr * 600)) {
+        return {{"ok", false}, {"code", "invalid_argument"}, {"error", "Analyse at most 10 minutes at a time"}};
+    }
+    auto frames = trackPitch(audio, sr);
+    return {{"ok", true}, {"source", source},
+            {"pitch", pitchReport(frames, beats, meta_.keyRoot, meta_.keyScale)},
+            {"sibilance", sibilanceReport(audio, sr, beats)}};
 }
 
 json StudioEngine::addPlugin(const std::string& trackId, const std::string& pluginType,
@@ -2520,7 +2593,7 @@ json StudioEngine::addPlugin(const std::string& trackId, const std::string& plug
     if (!plugin) {
         return {{"ok", false}, {"code", "invalid_argument"},
                 {"error", "Unsupported plugin type: " + pluginType + ". Use eq, compressor, reverb, delay, chorus, phaser, "
-                          "lowpass, highpass, pitchshift, impulse_response, or vocal_chain."}};
+                          "lowpass, highpass, pitchshift, impulse_response, deesser, or vocal_chain."}};
     }
     ensurePluginId(*plugin);
     if (auto* ir = dynamic_cast<te::ImpulseResponsePlugin*>(plugin.get())) {

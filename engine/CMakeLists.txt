@@ -5,6 +5,8 @@ set(ENGINE_SOURCES
     src/Schema.cpp
     src/StudioEngine.cpp
     src/SelectiveRevert.cpp
+    src/DeEsser.cpp
+    src/PitchAnalysis.cpp
     src/ApiServer.cpp
 )
 

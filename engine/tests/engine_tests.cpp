@@ -377,8 +377,8 @@ int runAmartrackEngineTests() {
             return r["ok"].get<bool>() && peak > 0.01f ? std::string() : what + " silenced the track";
         };
         auto chain = studio.addPlugin(trackId, "vocal_chain", "agent");
-        EXPECT(chain["ok"].get<bool>() && chain["plugins"].size() == 4, "vocal_chain adds four plugins: " + chain.dump().substr(0, 300));
-        EXPECT(chain["plugins"][0]["mode"] == "highpass" && chain["plugins"][3]["impulseResponse"] == "plate",
+        EXPECT(chain["ok"].get<bool>() && chain["plugins"].size() == 5, "vocal_chain adds five plugins: " + chain.dump().substr(0, 300));
+        EXPECT(chain["plugins"][0]["mode"] == "highpass" && chain["plugins"][3]["type"] == "deesser" && chain["plugins"][4]["impulseResponse"] == "plate",
                "Chain starts with a highpass and ends with a plate reverb");
         EXPECT(audible("vocal_chain").empty(), "Track is audible through the vocal chain");
         std::string hpId = chain["plugins"][0]["id"];
@@ -386,7 +386,7 @@ int runAmartrackEngineTests() {
         EXPECT(toLow["ok"].get<bool>() && toLow["plugin"]["mode"] == "lowpass", "Filter mode switches");
         auto badParam = studio.updatePlugin(trackId, hpId, {{"parameters", {{"nope", 1.0}}}}, "agent");
         EXPECT(!badParam["ok"].get<bool>(), "Unknown plugin parameter is rejected");
-        std::string irId = chain["plugins"][3]["id"];
+        std::string irId = chain["plugins"][4]["id"];
         EXPECT(studio.updatePlugin(trackId, irId, {{"impulseResponse", "hall"}}, "agent")["plugin"]["impulseResponse"] == "hall",
                "Impulse response switches to hall");
         EXPECT(!studio.updatePlugin(trackId, irId, {{"impulseResponse", "cathedral"}}, "agent")["ok"].get<bool>(), "Unknown impulse rejected");
@@ -439,6 +439,104 @@ int runAmartrackEngineTests() {
         for (const auto& t : after["tracks"]) for (const auto& p : t["plugins"]) if (p["type"] == "send") orphan = true;
         EXPECT(!orphan, "Deleting a bus removes the sends feeding it");
         std::cout << "  PASS: Bus tracks, pre/post sends, send automation, bus deletion" << std::endl;
+    }
+
+    // 16. De-esser and pitch analysis on a synthetic vocal-like take.
+    {
+        // 2 s: a 220 Hz (A3) tone, 25 cents sharp, then a burst of high-passed noise ("s"), then G3 in tune.
+        const double sr = 44100.0;
+        juce::AudioBuffer<float> take(1, static_cast<int>(sr * 2.0));
+        juce::Random rng(7);
+        juce::IIRFilter hp;
+        hp.setCoefficients(juce::IIRCoefficients::makeHighPass(sr, 6000.0));
+        for (int i = 0; i < take.getNumSamples(); ++i) {
+            double t = i / sr;
+            float v = 0.0f;
+            if (t < 0.8) v = 0.4f * static_cast<float>(std::sin(2 * M_PI * 220.0 * std::pow(2.0, 25.0 / 1200.0) * t));
+            else if (t < 1.0) v = 0.6f * hp.processSingleSampleRaw(rng.nextFloat() * 2.0f - 1.0f);
+            else if (t < 1.8) v = 0.4f * static_cast<float>(std::sin(2 * M_PI * 196.0 * t));
+            take.setSample(0, i, v);
+        }
+        auto wavFile = tmpDir.getChildFile("take.wav");
+        {
+            juce::WavAudioFormat wav;
+            auto stream = std::unique_ptr<juce::FileOutputStream>(wavFile.createOutputStream());
+            std::unique_ptr<juce::AudioFormatWriter> w(wav.createWriterFor(stream.get(), sr, 1, 24, {}, 0));
+            stream.release();
+            w->writeFromAudioSampleBuffer(take, 0, take.getNumSamples());
+        }
+        auto vox = studio.addTrack("Vox", "audio", "none", "", "agent");
+        std::string voxId = vox["track"]["id"];
+        auto clip = studio.addAudioClip(voxId, "Take", wavFile.getFullPathName().toStdString(), 64.0, -1.0, "agent");
+        std::string clipId = clip["clip"]["id"];
+
+        auto a = studio.analyzeAudio("", clipId, -1.0, -1.0);
+        EXPECT(a["ok"].get<bool>(), "Clip analysis succeeds: " + a.dump().substr(0, 200));
+        auto notes = a["pitch"]["notes"];
+        EXPECT(notes.size() >= 2, "Two sung notes are found: " + notes.dump().substr(0, 400));
+        EXPECT(notes[0]["note"] == "A3" && std::fabs(notes[0]["cents"].get<double>() - 25.0) < 6.0,
+               "First note is A3 about 25 cents sharp: " + notes[0].dump());
+        EXPECT(notes.back()["note"] == "G3" && std::fabs(notes.back()["cents"].get<double>()) < 6.0, "Last note is G3 in tune");
+        EXPECT(notes[0]["startBeat"].get<double>() >= 64.0 - 1e-6, "Beats are absolute arrangement beats");
+        EXPECT(a["sibilance"]["count"].get<int>() >= 1, "The noise burst is reported as sibilance");
+        std::cout << "    ok: pitch analysis" << std::endl;
+
+        auto loudness = [&]() {  // RMS over the "s" burst (0.85-0.95 s into the take)
+            double tempo = studio.getSessionState()["tempo"].get<double>();
+            double b0 = 64.0 + 0.85 * tempo / 60.0, b1 = 64.0 + 0.95 * tempo / 60.0;
+            juce::File out;
+            studio.renderRange(b0, b1, {voxId}, out);
+            juce::AudioFormatManager fm;
+            fm.registerBasicFormats();
+            std::unique_ptr<juce::AudioFormatReader> r(fm.createReaderFor(out));
+            juce::AudioBuffer<float> b(2, static_cast<int>(r->lengthInSamples));
+            r->read(&b, 0, b.getNumSamples(), 0, true, true);
+            r.reset();
+            out.deleteFile();
+            return b.getRMSLevel(0, 0, b.getNumSamples());
+        };
+        float before = loudness();
+        auto de = studio.addPlugin(voxId, "deesser", "agent");
+        EXPECT(de["ok"].get<bool>() && de["plugin"]["type"] == "deesser", "De-esser is available");
+        studio.updatePlugin(voxId, de["plugin"]["id"], {{"parameters", {{"threshold", -40.0}, {"range", 18.0}}}}, "agent");
+        float after = loudness();
+        EXPECT(after < before * 0.35f, "De-esser reduces the sibilant burst by > 9 dB RMS ("
+               + std::to_string(before) + " -> " + std::to_string(after) + ")");
+        // Transparency: with no reduction, a tone at the crossover frequency passes unchanged.
+        {
+            auto bypassClip = tmpDir.getChildFile("tone.wav");
+            juce::AudioBuffer<float> tone(1, static_cast<int>(sr));
+            for (int i = 0; i < tone.getNumSamples(); ++i) tone.setSample(0, i, 0.3f * static_cast<float>(std::sin(2 * M_PI * 6500.0 * i / sr)));
+            juce::WavAudioFormat wav;
+            auto stream = std::unique_ptr<juce::FileOutputStream>(bypassClip.createOutputStream());
+            std::unique_ptr<juce::AudioFormatWriter> w(wav.createWriterFor(stream.get(), sr, 1, 24, {}, 0));
+            stream.release();
+            w->writeFromAudioSampleBuffer(tone, 0, tone.getNumSamples());
+            w.reset();
+            auto t = studio.addTrack("Tone", "audio", "none", "", "agent");
+            std::string toneId = t["track"]["id"];
+            studio.addAudioClip(toneId, "Tone", bypassClip.getFullPathName().toStdString(), 0.0, -1.0, "agent");
+            auto rms = [&]() {
+                juce::File out;
+                studio.renderRange(0.3, 1.0, {toneId}, out);
+                juce::AudioFormatManager fm;
+                fm.registerBasicFormats();
+                std::unique_ptr<juce::AudioFormatReader> r(fm.createReaderFor(out));
+                juce::AudioBuffer<float> b(2, static_cast<int>(r->lengthInSamples));
+                r->read(&b, 0, b.getNumSamples(), 0, true, true);
+                r.reset();
+                out.deleteFile();
+                return b.getRMSLevel(0, 0, b.getNumSamples());
+            };
+            float dry = rms();
+            auto d2 = studio.addPlugin(toneId, "deesser", "agent");
+            studio.updatePlugin(toneId, d2["plugin"]["id"], {{"parameters", {{"range", 0.0}}}}, "agent");
+            float wet = rms();
+            EXPECT(std::fabs(juce::Decibels::gainToDecibels(wet / dry)) < 0.5, "De-esser is transparent with no reduction ("
+                   + std::to_string(dry) + " vs " + std::to_string(wet) + ")");
+            studio.deleteTrack(toneId, "agent");
+        }
+        std::cout << "  PASS: De-esser and pitch/sibilance analysis" << std::endl;
     }
 
     tmpDir.deleteRecursively();

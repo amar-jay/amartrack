@@ -80,7 +80,7 @@ const std::map<std::string, std::vector<FieldSpec>>& requestSchemas() {
         {"humanizeClip", {{"timingBeats", "number", "Default 0.03"}, {"velocityRange", "integer", "Default 12"}}},
         {"transposeClip", {{"semitones", "integer", ""}}},
         {"addPlugin", {{"type", "string", "eq | compressor | reverb | delay | chorus | phaser | lowpass | highpass | pitchshift | "
-                                          "impulse_response | vocal_chain (adds highpass, compressor, eq, plate reverb)"}}},
+                                          "impulse_response | deesser | vocal_chain (adds highpass, compressor, eq, de-esser, plate reverb)"}}},
         {"updatePlugin", {{"enabled", "boolean", ""},
                           {"parameters", "object", "Parameter ID → value; IDs are in the plugin's serialized parameters; unknown IDs are rejected"},
                           {"mode", "string", "lowpass | highpass (filter plugins)"},
