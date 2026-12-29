@@ -296,7 +296,7 @@ npm run --silent cli -- cues --all                                    # every cu
 npm run --silent cli -- cue-done CUE_ID "Added a counter-melody in bars 5–7" --transaction TRANSACTION_ID
 ```
 
-Each cue has `text`, `kind` (`note` or `sample`), optional `trackId`/`clipId`, and a `startBeat`/`endBeat` range in absolute beats. A `sample` cue points at a freshly recorded or imported audio clip to fit into the song. `cue` and `cue-next` return the cue with its context:
+Each cue has `text`, `kind` (`note` or `sample`), optional `trackId`/`clipId`, and a `startBeat`/`endBeat` range in absolute beats. A `sample` cue points at a freshly recorded or imported audio clip to fit into the song. A `note` cue marked over a single recorded clip also carries that `clipId`, so requests like “Tune this take, keep it natural” or “Tame the harsh S’s” (one-tap presets in the studio) come with the take to work on: use `pitch --clip`, `tune`, the `deesser`, or a bus send as fits. `cue` and `cue-next` return the cue with its context:
 
 - `revision`: pass it as `expectedRevision` to your transaction so a musician edit in the meantime is caught.
 - `range`: `startBeat`/`endBeat`, the 1-based `bars`, `seconds`, and `wholeSong`. Without a range, a clip cue uses the clip's span.

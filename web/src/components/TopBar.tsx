@@ -16,8 +16,7 @@ import {
   SkipBack,
   Square,
   Undo2,
-  Upload,
-} from 'lucide-react';
+  Upload, Package } from 'lucide-react';
 import { useStudioStore, usePendingReviews } from '../store/studioStore';
 import { useSettings } from '../store/settingsStore';
 import { NOTE_NAMES, SCALES, scaleLabel } from '../types';
@@ -54,6 +53,7 @@ function SessionMenu() {
   const loadSaved = useStudioStore((s) => s.loadSavedSession);
   const save = useStudioStore((s) => s.saveSession);
   const exportMix = useStudioStore((s) => s.exportMix);
+  const exportBundle = useStudioStore((s) => s.exportBundle);
   const upload = useStudioStore((s) => s.uploadAudioFile);
   const setNewOpen = useStudioStore((s) => s.setNewSessionOpen);
   const [open, setOpen] = useState(false);
@@ -112,6 +112,7 @@ function SessionMenu() {
           <MenuRow icon={<FilePlus2 size={14} />} label="New session…" onClick={() => { setOpen(false); setNewOpen(true); }} />
           <MenuRow icon={<Save size={14} />} label="Save" hint="Ctrl S" onClick={() => { setOpen(false); void save(); }} />
           <MenuRow icon={<Download size={14} />} label="Export mixdown (WAV)" onClick={() => { setOpen(false); exportMix(); }} />
+          <MenuRow icon={<Package size={14} />} label="Export project (zip with all audio)" onClick={() => { setOpen(false); void exportBundle(); }} />
           <MenuRow icon={<Upload size={14} />} label="Import audio file…" onClick={() => { setOpen(false); file.current?.click(); }} />
           <div className="my-1 h-px bg-line" />
           <div className="label px-2 pb-1 pt-1.5">Templates</div>

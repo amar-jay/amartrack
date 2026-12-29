@@ -130,6 +130,57 @@ app.post('/api/audio/upload', upload.single('file'), async (req, res) => {
   }
 });
 
+// Portable project export: the engine collects the session and its media into
+// <workspace>/exports/<name>-<time>/ and a .zip beside it; the browser downloads the zip.
+const EXPORTS_DIR = path.join(WORKSPACE_DIR, 'exports');
+app.post('/api/export/bundle', async (_req, res) => {
+  try {
+    const upstream = await fetch(`${ENGINE_URL}/api/session/collect`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ zip: true }),
+    });
+    const out = (await upstream.json()) as {
+      ok?: boolean; error?: string; zip?: string; zipError?: string; complete?: boolean; missing?: string[]; assets?: number;
+    };
+    if (!upstream.ok || !out.ok) {
+      res.status(upstream.status >= 400 ? upstream.status : 500).json({ ok: false, error: out.error || 'Export failed' });
+      return;
+    }
+    if (!out.zip) {
+      res.status(500).json({ ok: false, error: out.zipError || 'The bundle was written but could not be zipped' });
+      return;
+    }
+    const zip = path.resolve(out.zip);
+    if (path.dirname(zip) !== path.resolve(EXPORTS_DIR) || !fs.existsSync(zip)) {
+      // Engine on another host: the bundle exists there, but this server can't serve it.
+      res.json({ ok: true, complete: out.complete, missing: out.missing ?? [], assets: out.assets, enginePath: out.zip });
+      return;
+    }
+    const name = path.basename(zip);
+    res.json({
+      ok: true, complete: out.complete, missing: out.missing ?? [], assets: out.assets, file: name,
+      downloadUrl: `/api/export/download/${encodeURIComponent(name)}`,
+    });
+  } catch (err: any) {
+    res.status(502).json({ ok: false, error: `Tracktion Engine unreachable: ${err?.message || String(err)}` });
+  }
+});
+app.get('/api/export/download/:name', (req, res) => {
+  const name = req.params.name;
+  // Only plain .zip file names directly inside the exports directory.
+  if (name !== path.basename(name) || !name.toLowerCase().endsWith('.zip')) {
+    res.status(400).json({ ok: false, error: 'Invalid export name' });
+    return;
+  }
+  const file = path.join(EXPORTS_DIR, name);
+  if (!fs.existsSync(file)) {
+    res.status(404).json({ ok: false, error: `Export not found: ${name}` });
+    return;
+  }
+  res.download(file, name);
+});
+
 // Cues: the musician's marks and notes for the background agent.
 // The agent reads them through the Amartrack CLI (cues / cue-ack / cue-done).
 interface Cue {

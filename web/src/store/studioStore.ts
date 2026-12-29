@@ -180,6 +180,8 @@ interface StudioStore {
   newSession: (name: string, tempo: number, keyRoot: number, keyScale: string) => Promise<void>;
   saveSession: () => Promise<void>;
   exportMix: () => void;
+  /** Collect the session and all its audio into a zip and download it. */
+  exportBundle: () => Promise<void>;
   undo: () => Promise<void>;
   redo: () => Promise<void>;
 
@@ -1024,6 +1026,32 @@ export const useStudioStore = create<StudioStore>((set, get) => {
       if (res) {
         await get().fetchSavedSessions();
         get().toast('Saved', 'success', { detail: res.filePath.split('/').pop() });
+      }
+    },
+    exportBundle: async () => {
+      get().toast('Collecting the project…', 'info', { detail: 'Copying the session and every audio file it uses.' });
+      try {
+        const res = await api<{ downloadUrl?: string; file?: string; complete?: boolean; missing?: string[]; assets?: number; enginePath?: string }>(
+          '/api/export/bundle',
+          { method: 'POST', body: '{}' }
+        );
+        if (!res.downloadUrl) {
+          get().toast('Project exported on the engine host', 'info', { detail: res.enginePath });
+          return;
+        }
+        const a = document.createElement('a');
+        a.href = res.downloadUrl;
+        a.download = res.file ?? 'project.zip';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        if (res.complete === false) {
+          get().toast('Exported, but some audio is missing', 'error', { detail: (res.missing ?? []).join('\n') });
+        } else {
+          get().toast('Project exported', 'success', { detail: `${res.assets ?? 0} audio files included. Unzip and open the .tracktionedit.` });
+        }
+      } catch (err) {
+        get().toast('Export failed', 'error', { detail: (err as Error).message });
       }
     },
     exportMix: () => {

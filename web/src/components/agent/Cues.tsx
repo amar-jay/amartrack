@@ -118,6 +118,17 @@ export function CueList() {
 }
 
 /** Floating composer that appears after marking a spot in the arrangement. */
+// One-tap requests the musician can send with a mark. Vocal ones appear when the
+// mark covers recorded audio; the agent still decides how to do it.
+const VOCAL_PRESETS = [
+  'Tune this take, keep it natural',
+  'Tame the harsh S’s',
+  'Put this in a shared vocal reverb',
+  'Double it an octave up, quietly',
+  'Delay throw on the last word',
+];
+const GENERAL_PRESETS = ['Build up into this', 'Strip it back here', 'Add a fill at the end', 'Make this hit harder'];
+
 export function MarkComposer() {
   const mark = useStudioStore((s) => s.mark);
   const session = useStudioStore((s) => s.session);
@@ -136,10 +147,26 @@ export function MarkComposer() {
   if (!mark || !session) return null;
   const bpb = session.timeSigNumerator;
   const track = session.tracks.find((t) => t.id === mark.trackId);
+  // A single recorded clip under the mark is passed along so the agent gets its source region.
+  const audioUnder = !whole && track
+    ? track.clips.filter((c) => c.type === 'audio' && c.startBeat < mark.end && c.startBeat + c.lengthBeats > mark.start)
+    : [];
+  const presets = audioUnder.length ? [...VOCAL_PRESETS, ...GENERAL_PRESETS] : GENERAL_PRESETS;
   const submit = () => {
     if (!text.trim()) return;
-    void addCue({ text: text.trim(), kind: 'note', trackId: whole ? null : mark.trackId, startBeat: mark.start, endBeat: mark.end });
+    void addCue({
+      text: text.trim(),
+      kind: 'note',
+      trackId: whole ? null : mark.trackId,
+      ...(audioUnder.length === 1 ? { clipId: audioUnder[0].id } : {}),
+      startBeat: mark.start,
+      endBeat: mark.end,
+    });
     setText('');
+  };
+  const usePreset = (p: string) => {
+    setText((t) => (t.trim() ? `${t.trim()}. ${p}` : p));
+    input.current?.focus();
   };
   return (
     <div className="pointer-events-none absolute inset-x-0 top-14 z-40 flex justify-center px-4">
@@ -174,6 +201,17 @@ export function MarkComposer() {
           placeholder="What should happen here? e.g. “drums drop out, bass carries it”"
           className="w-full resize-none rounded-lg border border-line bg-sunken px-3 py-2 text-sm outline-none placeholder:text-faint focus:border-brand/60"
         />
+        <div className="mt-1.5 flex flex-wrap gap-1">
+          {presets.map((p) => (
+            <button
+              key={p}
+              className="rounded-full border border-line px-2 py-0.5 text-2xs text-subtle hover:border-brand/50 hover:text-fg"
+              onClick={() => usePreset(p)}
+            >
+              {p}
+            </button>
+          ))}
+        </div>
         <div className="mt-2 flex items-center gap-2">
           <Button variant="ghost" size="xs" onClick={() => void setLoop(true, mark.start, mark.end)}>
             Loop it
