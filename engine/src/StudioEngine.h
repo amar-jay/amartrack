@@ -195,6 +195,9 @@ public:
 
 private:
     json buildTemplate(const std::string& templateName);
+    juce::File generatedImpulse(const std::string& name, std::string& error) const;
+    std::string loadImpulse(te::ImpulseResponsePlugin& ir, const std::string& nameOrPath);
+    json addVocalChain(te::AudioTrack& track);
     json computeAuditionRange(const json& before, const json& after) const;
     std::string renderSnapshotRange(const std::string& xml, double startBeat, double endBeat, const juce::File& outFile);
     struct AutomationTarget {

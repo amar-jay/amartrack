@@ -138,6 +138,10 @@ StudioEngine::StudioEngine(const juce::File& workspaceDir)
         std::make_unique<HeadlessUIBehaviour>(),
         std::make_unique<StudioEngineBehaviour>());
 
+    // Not in Tracktion's default built-ins; needed for convolution reverb (and to load
+    // sessions that use it).
+    engine_->getPluginManager().createBuiltInType<te::ImpulseResponsePlugin>();
+
     // Pre-generate studio drum kit WAVs so first track creation is instantaneous
     DrumKitGenerator::ensureDrumKit(drumKitDir_, "lofi");
 
@@ -249,6 +253,8 @@ json StudioEngine::serializePlugin(te::Plugin& plugin) const {
     else if (ptype == te::ChorusPlugin::xmlTypeName) friendlyType = "chorus";
     else if (ptype == te::LowPassPlugin::xmlTypeName) friendlyType = "lowpass";
     else if (ptype == te::PhaserPlugin::xmlTypeName) friendlyType = "phaser";
+    else if (ptype == te::PitchShiftPlugin::xmlTypeName) friendlyType = "pitchshift";
+    else if (ptype == te::ImpulseResponsePlugin::xmlTypeName) friendlyType = "impulse_response";
 
     json params = json::array();
     auto autoParams = plugin.getAutomatableParameters();
@@ -281,7 +287,7 @@ json StudioEngine::serializePlugin(te::Plugin& plugin) const {
         });
     }
 
-    return {
+    json out = {
         {"id", pid},
         {"type", friendlyType},
         {"name", plugin.getName().toStdString()},
@@ -289,6 +295,9 @@ json StudioEngine::serializePlugin(te::Plugin& plugin) const {
         {"isInstrument", plugin.isSynth()},
         {"parameters", params}
     };
+    if (auto* lp = dynamic_cast<te::LowPassPlugin*>(&plugin)) out["mode"] = lp->isLowPass() ? "lowpass" : "highpass";
+    if (auto* ir = dynamic_cast<te::ImpulseResponsePlugin*>(&plugin)) out["impulseResponse"] = ir->name.get().toStdString();
+    return out;
 }
 
 json StudioEngine::serializeClip(te::Clip& clip, const std::string& trackId) const {
@@ -2273,6 +2282,113 @@ json StudioEngine::transposeClip(const std::string& clipId, int semitones,
 // Plugins & FX
 // =============================================================================
 
+// =============================================================================
+// Vocal effects: generated impulse responses and a one-call vocal chain
+// =============================================================================
+
+juce::File StudioEngine::generatedImpulse(const std::string& name, std::string& error) const {
+    struct Shape { double seconds, predelayMs, darkness, density; };
+    static const std::map<std::string, Shape> shapes = {
+        {"room", {0.7, 8.0, 0.45, 1.0}},
+        {"plate", {1.8, 2.0, 0.15, 1.6}},
+        {"hall", {2.8, 24.0, 0.6, 0.8}},
+    };
+    auto it = shapes.find(name);
+    if (it == shapes.end()) { error = "Unknown impulse \"" + name + "\". Use room, plate, hall, or an absolute WAV path."; return {}; }
+    auto file = workspaceDir_.getChildFile("assets/impulses").getChildFile(name + ".wav");
+    if (file.existsAsFile()) return file;
+
+    // Exponentially decaying stereo noise, low-passed more as it decays: a simple,
+    // deterministic synthetic reverb tail (same file every time for a given name).
+    const double sr = 44100.0;
+    const auto& sh = it->second;
+    int n = static_cast<int>(sr * (sh.seconds + sh.predelayMs / 1000.0));
+    juce::AudioBuffer<float> buf(2, n);
+    buf.clear();
+    juce::Random rng(static_cast<juce::int64>(std::hash<std::string>{}(name)));
+    int pre = static_cast<int>(sr * sh.predelayMs / 1000.0);
+    double decayPerSample = std::log(1000.0) / (sh.seconds * sr);  // -60 dB over `seconds`
+    for (int ch = 0; ch < 2; ++ch) {
+        float lp = 0.0f;
+        auto* d = buf.getWritePointer(ch);
+        for (int i = pre; i < n; ++i) {
+            double t = static_cast<double>(i - pre);
+            double env = std::exp(-decayPerSample * t);
+            float noise = (rng.nextFloat() * 2.0f - 1.0f) * static_cast<float>(sh.density);
+            float coeff = static_cast<float>(std::min(0.98, sh.darkness * (0.5 + t / (sh.seconds * sr))));
+            lp = lp * coeff + noise * (1.0f - coeff);
+            d[i] = static_cast<float>(lp * env);
+        }
+    }
+    file.getParentDirectory().createDirectory();
+    juce::WavAudioFormat wav;
+    auto stream = std::unique_ptr<juce::FileOutputStream>(file.createOutputStream());
+    std::unique_ptr<juce::AudioFormatWriter> writer;
+    if (stream && stream->openedOk()) writer.reset(wav.createWriterFor(stream.get(), sr, 2, 24, {}, 0));
+    if (!writer) { error = "Cannot write impulse " + file.getFullPathName().toStdString(); return {}; }
+    stream.release();
+    writer->writeFromAudioSampleBuffer(buf, 0, n);
+    return file;
+}
+
+std::string StudioEngine::loadImpulse(te::ImpulseResponsePlugin& ir, const std::string& nameOrPath) {
+    juce::File file;
+    std::string error;
+    if (juce::File::isAbsolutePath(nameOrPath)) {
+        file = juce::File(nameOrPath);
+        if (!file.existsAsFile()) return "Impulse file not found: " + nameOrPath;
+    } else {
+        file = generatedImpulse(nameOrPath, error);
+        if (!error.empty()) return error;
+    }
+    if (!ir.loadImpulseResponse(file)) return "Could not load impulse response: " + file.getFullPathName().toStdString();
+    ir.name = juce::File::isAbsolutePath(nameOrPath) ? file.getFileNameWithoutExtension() : juce::String(nameOrPath);
+    return "";
+}
+
+json StudioEngine::addVocalChain(te::AudioTrack& track) {
+    // A conventional starting chain: clean the low end, level, shape, then space.
+    auto set = [](te::Plugin& p, const char* id, float value) {
+        if (auto param = p.getAutomatableParameterByID(id)) {
+            auto r = param->getValueRange();
+            param->setParameter(juce::jlimit(r.getStart(), r.getEnd(), value), juce::dontSendNotification);
+        }
+    };
+    json added = json::array();
+    auto add = [&](const std::string& type) -> te::Plugin* {
+        auto p = SynthPresets::addEffectPlugin(track, type);
+        if (!p) return nullptr;
+        ensurePluginId(*p);
+        return p.get();
+    };
+    auto* hp = add("highpass");
+    auto* comp = add("compressor");
+    auto* eq = add("eq");
+    auto* verb = add("impulse_response");
+    if (!hp || !comp || !eq || !verb) return {{"ok", false}, {"error", "Could not create the vocal chain"}};
+
+    set(*hp, "frequency", 90.0f);
+    set(*comp, "threshold", juce::Decibels::decibelsToGain(-18.0f));
+    set(*comp, "ratio", 1.0f - 1.0f / 3.0f);  // 3:1
+    set(*comp, "attack", 8.0f);
+    set(*comp, "release", 120.0f);
+    set(*comp, "output gain", 4.0f);
+    set(*eq, "Low-pass freq", 250.0f);   // low shelf: a little less mud
+    set(*eq, "Low-pass gain", -2.5f);
+    set(*eq, "Mid freq 1", 3200.0f);     // presence
+    set(*eq, "Mid gain 1", 2.5f);
+    set(*eq, "High-pass freq", 11000.0f); // high shelf: air
+    set(*eq, "High-pass gain", 2.0f);
+    auto error = loadImpulse(*static_cast<te::ImpulseResponsePlugin*>(verb), "plate");
+    if (!error.empty()) return {{"ok", false}, {"error", error}};
+    set(*verb, "mix", 0.18f);
+
+    for (auto* p : {hp, comp, eq, verb}) added.push_back(serializePlugin(*p));
+    return {{"ok", true}, {"plugins", added},
+            {"note", "highpass 90 Hz → compressor 3:1 at -18 dB → EQ (−2.5 dB @250 Hz, +2.5 dB @3.2 kHz, +2 dB air) → plate reverb 18% mix. "
+                     "Tune with updatePlugin; there is no de-esser yet."}};
+}
+
 json StudioEngine::addPlugin(const std::string& trackId, const std::string& pluginType,
                              const std::string& actor) {
     auto* track = findTrackById(trackId);
@@ -2282,11 +2398,28 @@ json StudioEngine::addPlugin(const std::string& trackId, const std::string& plug
     auto beforeXml = exportEditXml();
     auto beforeMeta = meta_.toJson();
 
+    if (pluginType == "vocal_chain") {
+        auto chain = addVocalChain(*track);
+        if (!chain.value("ok", false)) return chain;
+        if (actor != "system") {
+            finalizeMutation(actor, "Add vocal chain to \"" + track->getName().toStdString() + "\"",
+                             beforeState, beforeXml, beforeMeta, true);
+        }
+        chain["session"] = getSessionState();
+        return chain;
+    }
+
     auto plugin = SynthPresets::addEffectPlugin(*track, pluginType);
     if (!plugin) {
-        return {{"ok", false}, {"error", "Unsupported plugin type: " + pluginType}};
+        return {{"ok", false}, {"code", "invalid_argument"},
+                {"error", "Unsupported plugin type: " + pluginType + ". Use eq, compressor, reverb, delay, chorus, phaser, "
+                          "lowpass, highpass, pitchshift, impulse_response, or vocal_chain."}};
     }
     ensurePluginId(*plugin);
+    if (auto* ir = dynamic_cast<te::ImpulseResponsePlugin*>(plugin.get())) {
+        auto error = loadImpulse(*ir, "room");
+        if (!error.empty()) return {{"ok", false}, {"error", error}};
+    }
 
     if (actor != "system") {
         finalizeMutation(actor, "Add " + plugin->getName().toStdString() + " to \"" + track->getName().toStdString() + "\"",
@@ -2309,17 +2442,36 @@ json StudioEngine::updatePlugin(const std::string& trackId, const std::string& p
     if (patch.contains("enabled") && patch["enabled"].is_boolean()) {
         plugin->setEnabled(patch["enabled"].get<bool>());
     }
+    if (patch.contains("mode")) {
+        auto* lp = dynamic_cast<te::LowPassPlugin*>(plugin);
+        auto mode = patch["mode"].get<std::string>();
+        if (!lp || (mode != "lowpass" && mode != "highpass")) {
+            return {{"ok", false}, {"code", "invalid_argument"},
+                    {"error", "mode applies to lowpass/highpass filters and must be lowpass or highpass"}};
+        }
+        lp->mode = juce::String(mode);
+    }
+    if (patch.contains("impulseResponse")) {
+        auto* ir = dynamic_cast<te::ImpulseResponsePlugin*>(plugin);
+        if (!ir) return {{"ok", false}, {"code", "invalid_argument"}, {"error", "impulseResponse applies to impulse_response plugins"}};
+        auto error = loadImpulse(*ir, patch["impulseResponse"].get<std::string>());
+        if (!error.empty()) return {{"ok", false}, {"code", "invalid_argument"}, {"error", error}};
+    }
     if (patch.contains("parameters") && patch["parameters"].is_object()) {
         for (auto& [paramKey, valJson] : patch["parameters"].items()) {
-            if (!valJson.is_number()) continue;
-            float val = valJson.get<float>();
+            te::AutomatableParameter* target = nullptr;
             for (auto* p : plugin->getAutomatableParameters()) {
-                if (p && (p->paramID.toStdString() == paramKey || p->getParameterName().toStdString() == paramKey)) {
-                    auto range = p->getValueRange();
-                    p->setParameter(juce::jlimit(range.getStart(), range.getEnd(), val), juce::dontSendNotification);
-                    break;
-                }
+                if (p && (p->paramID.toStdString() == paramKey || p->getParameterName().toStdString() == paramKey)) { target = p; break; }
             }
+            if (!target || !valJson.is_number()) {
+                std::string ids;
+                for (auto* p : plugin->getAutomatableParameters()) if (p) ids += (ids.empty() ? "" : ", ") + p->paramID.toStdString();
+                return {{"ok", false}, {"code", "invalid_argument"},
+                        {"error", (target ? "Parameter \"" + paramKey + "\" needs a number" : "Unknown parameter \"" + paramKey + "\"")
+                                  + " on " + plugin->getName().toStdString() + ". Parameters: " + ids}};
+            }
+            auto range = target->getValueRange();
+            target->setParameter(juce::jlimit(range.getStart(), range.getEnd(), valJson.get<float>()), juce::dontSendNotification);
         }
     }
 

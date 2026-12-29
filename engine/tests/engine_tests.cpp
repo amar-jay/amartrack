@@ -364,6 +364,42 @@ int runAmartrackEngineTests() {
         std::cout << "  PASS: Selective revert (keep later work, conflicts, preview, recreate)" << std::endl;
     }
 
+    // 14. Vocal effects: vocal chain, highpass mode, pitch shift, convolution reverb.
+    {
+        auto st = studio.getSessionState();
+        std::string trackId = st["tracks"][1]["id"];
+        auto audible = [&](const std::string& what) {
+            juce::File out;
+            auto r = studio.renderRange(0.0, 8.0, {trackId}, out);
+            float peak = 0.0f;
+            for (float p : amartrack::StudioEngine::extractWaveformPeaks(out, 32)) peak = std::max(peak, p);
+            out.deleteFile();
+            return r["ok"].get<bool>() && peak > 0.01f ? std::string() : what + " silenced the track";
+        };
+        auto chain = studio.addPlugin(trackId, "vocal_chain", "agent");
+        EXPECT(chain["ok"].get<bool>() && chain["plugins"].size() == 4, "vocal_chain adds four plugins: " + chain.dump().substr(0, 300));
+        EXPECT(chain["plugins"][0]["mode"] == "highpass" && chain["plugins"][3]["impulseResponse"] == "plate",
+               "Chain starts with a highpass and ends with a plate reverb");
+        EXPECT(audible("vocal_chain").empty(), "Track is audible through the vocal chain");
+        std::string hpId = chain["plugins"][0]["id"];
+        auto toLow = studio.updatePlugin(trackId, hpId, {{"mode", "lowpass"}}, "agent");
+        EXPECT(toLow["ok"].get<bool>() && toLow["plugin"]["mode"] == "lowpass", "Filter mode switches");
+        auto badParam = studio.updatePlugin(trackId, hpId, {{"parameters", {{"nope", 1.0}}}}, "agent");
+        EXPECT(!badParam["ok"].get<bool>(), "Unknown plugin parameter is rejected");
+        std::string irId = chain["plugins"][3]["id"];
+        EXPECT(studio.updatePlugin(trackId, irId, {{"impulseResponse", "hall"}}, "agent")["plugin"]["impulseResponse"] == "hall",
+               "Impulse response switches to hall");
+        EXPECT(!studio.updatePlugin(trackId, irId, {{"impulseResponse", "cathedral"}}, "agent")["ok"].get<bool>(), "Unknown impulse rejected");
+
+        auto ps = studio.addPlugin(trackId, "pitchshift", "agent");
+        EXPECT(ps["ok"].get<bool>() && ps["plugin"]["type"] == "pitchshift", "Pitch shift is available");
+        EXPECT(studio.updatePlugin(trackId, ps["plugin"]["id"], {{"parameters", {{"semitones up", 7.0}}}}, "agent")["ok"].get<bool>(),
+               "Pitch shift accepts semitones");
+        auto pitched = audible("pitchshift");
+        EXPECT(pitched.empty(), pitched);
+        std::cout << "  PASS: Vocal chain, highpass mode, convolution reverb, pitch shift" << std::endl;
+    }
+
     tmpDir.deleteRecursively();
     std::cout << "ALL AMARTRACK TRACKTION ENGINE TESTS PASSED!" << std::endl;
     return 0;

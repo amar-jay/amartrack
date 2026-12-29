@@ -245,12 +245,28 @@ te::Plugin::Ptr SynthPresets::addEffectPlugin(te::AudioTrack& track, const std::
         xmlType = te::LowPassPlugin::xmlTypeName;
     } else if (pluginType == "phaser") {
         xmlType = te::PhaserPlugin::xmlTypeName;
+    } else if (pluginType == "highpass") {
+        xmlType = te::LowPassPlugin::xmlTypeName;
+    } else if (pluginType == "pitchshift" || pluginType == "pitch_shift") {
+        xmlType = te::PitchShiftPlugin::xmlTypeName;
+    } else if (pluginType == "impulse_response" || pluginType == "convolution") {
+        xmlType = te::ImpulseResponsePlugin::xmlTypeName;
     } else {
         return nullptr;
     }
 
     auto plugin = edit.getPluginCache().createNewPlugin(xmlType, {});
     if (!plugin) return nullptr;
+    if (pluginType == "highpass") {
+        if (auto* lp = dynamic_cast<te::LowPassPlugin*>(plugin.get())) {
+            lp->mode = "highpass";
+            lp->frequency->setParameter(100.0f, juce::dontSendNotification);
+        }
+    }
+    if (auto* ps = dynamic_cast<te::PitchShiftPlugin*>(plugin.get())) {
+        // SoundTouch is the time-stretcher compiled into this build.
+        ps->mode = static_cast<int>(te::TimeStretcher::soundtouchBetter);
+    }
 
     // Insert before the track's volume/level-meter plugins so FX are pre-fader
     int insertIdx = 0;

@@ -53,6 +53,24 @@ npm run --silent cli -- call updateClip '["CLIP_ID",{"offsetSeconds":3.2,"gainDb
 
 The `operations` command lists supported method names and their ordered arguments. A `?` marks an optional argument. Omit trailing optional arguments or use `null` in their slots to accept defaults while providing later arguments. Use `call OP -` to read the JSON array from stdin. The mutation catalog includes session settings, tracks, MIDI and audio clips, individual MIDI notes, plugins, markers, and undo and redo. JSON object arguments use the engine field names. MIDI notes use `pitch`, `startBeat`, `lengthBeats`, and `velocity`, with `id` on existing notes.
 
+### Effects
+
+`addPlugin TRACK_ID TYPE` inserts an effect before the track's fader. Types: `eq`, `compressor`, `reverb`, `delay`, `chorus`, `phaser`, `lowpass`, `highpass`, `pitchshift`, `impulse_response`, and the preset `vocal_chain`. Each plugin's `parameters` (with `id`, `min`, `max`, current `value` and `label`) appear on the track; set them with `updatePlugin` and automate them with `setAutomation` (`plugin/<pluginId>/<paramId>`). Unknown parameter IDs are rejected with the list of valid ones.
+
+```sh
+npm run --silent cli -- call addPlugin '["VOX_ID","vocal_chain"]'
+npm run --silent cli -- call updatePlugin '["VOX_ID","PLUGIN_ID",{"parameters":{"threshold":0.2,"ratio":0.75}}]'
+npm run --silent cli -- call addPlugin '["VOX_DOUBLE_ID","pitchshift"]'
+npm run --silent cli -- call updatePlugin '["VOX_DOUBLE_ID","PLUGIN_ID",{"parameters":{"semitones up":12}}]'
+npm run --silent cli -- call updatePlugin '["VOX_ID","REVERB_ID",{"impulseResponse":"hall"}]'
+```
+
+- `vocal_chain` adds, in order: a high-pass at 90 Hz, a compressor (3:1 at -18 dB, 8 ms attack, 120 ms release, +4 dB makeup), an EQ (−2.5 dB low shelf at 250 Hz, +2.5 dB at 3.2 kHz, +2 dB high shelf at 11 kHz) and a plate convolution reverb at 18% mix. The response lists the four plugins so you can tune them. There is no de-esser or pitch correction yet.
+- `highpass` is the filter plugin in high-pass mode (100 Hz by default). Filter plugins report `mode`; switch with `{"mode":"lowpass"|"highpass"}`.
+- `pitchshift` transposes the track's audio (`semitones up`, -12..12-ish range from its parameters) using SoundTouch. Duplicate a vocal to another track and shift it for octave or harmony doubles; for one clip, `pitchSemitones` on the clip also works.
+- `impulse_response` is a convolution reverb. It starts with the generated `room` impulse; `{"impulseResponse": "room" | "plate" | "hall"}` swaps in another generated impulse, or pass an absolute engine path to a WAV impulse. The impulse is stored inside the session. Parameters: `mix` (0 dry … 1 wet), `gain`, low/high cut and filter Q.
+- Compressor parameters use Tracktion's units: `threshold` is linear gain (0.01..1; -18 dB ≈ 0.126) and `ratio` is `1 - 1/ratio` (3:1 = 0.667); read `label` for the human-readable value.
+
 ### Audio regions
 
 An audio clip plays a region of its source file: `offsetSeconds` (alias `sourceStartSeconds`) is the source position at the clip's left edge, and `sourceEndSeconds` is where the region ends. `addAudioClip` accepts the region with the clip, so a chop is created in one step with no intermediate wrong region:
