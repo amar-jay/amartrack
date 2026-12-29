@@ -274,14 +274,15 @@ function ReviewCard({ tx }: { tx: TransactionRecord }) {
   const setMode = useStudioStore((s) => s.setAuditionMode);
   const loop = useStudioStore((s) => s.loopTransaction);
   const accept = useStudioStore((s) => s.acceptTransaction);
-  const revert = useStudioStore((s) => s.revertTransaction);
+  const revert = useStudioStore((s) => s.requestRevert);
   const stop = useStudioStore((s) => s.stop);
   const now = useNow();
   const [open, setOpen] = useState(false);
   const focused = reviewTxId === tx.id;
   const range = touchedRange(tx, session);
   const bpb = session?.timeSigNumerator ?? 4;
-  const canRevert = session ? tx.revisionAfter === session.revision : false;
+  const canRevert = tx.status !== 'reverted';
+  const isLatest = session ? tx.revisionAfter === session.revision : false;
   const activeMode = focused ? mode : 'live';
 
   return (
@@ -361,7 +362,7 @@ function ReviewCard({ tx }: { tx: TransactionRecord }) {
           icon={<RotateCcw size={13} />}
           disabled={!canRevert}
           onClick={() => void revert(tx.id)}
-          title={canRevert ? 'Restore the session to before this change' : 'Newer edits exist. Revert applies to the latest change only; use Undo to step back.'}
+          title={!canRevert ? 'Already reverted' : isLatest ? 'Restore the session to before this change' : 'Undo just this change and keep later edits (shows a preview first)'}
         >
           Revert
         </Button>

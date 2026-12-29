@@ -8,6 +8,7 @@ import { AgentRail } from './components/agent/AgentRail';
 import { ReviewBar } from './components/agent/ReviewBar';
 import { MarkComposer } from './components/agent/Cues';
 import { LockBanner } from './components/agent/LockBanner';
+import { RevertDialog } from './components/agent/RevertDialog';
 import { PromptDialogHost, SettingsModal, Toasts } from './components/Shell';
 import { ContextMenu } from './components/kit/Overlay';
 
@@ -115,6 +116,7 @@ export default function App() {
       <Toasts />
       <ContextMenu menu={menu} onClose={closeMenu} />
       <PromptDialogHost />
+      <RevertDialog />
       <SettingsModal />
       <NewSessionModal />
     </div>

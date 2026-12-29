@@ -245,8 +245,10 @@ const TrackLane = memo(function TrackLane({ track, session, ppb, width, height, 
     return Math.max(0, (e.clientX - r.left) / ppb);
   };
 
+  const isBus = track.type === 'bus';
   const createAt = (beat: number) => {
     const start = floorSnap(beat, bpb);
+    if (isBus) return;  // buses hold no clips; they return other tracks' sends
     if (track.type === 'audio') {
       pendingBeat.current = start;
       file.current?.click();
@@ -267,13 +269,14 @@ const TrackLane = memo(function TrackLane({ track, session, ppb, width, height, 
     const beat = beatAt(e);
     openMenu(e.clientX, e.clientY, [
       {
-        label: track.type === 'audio' ? 'Import audio here…' : 'New MIDI clip here',
+        label: isBus ? 'Bus tracks hold no clips' : track.type === 'audio' ? 'Import audio here…' : 'New MIDI clip here',
         icon: track.type === 'audio' ? <AudioLines size={13} /> : <Music2 size={13} />,
+        disabled: isBus,
         onSelect: () => createAt(beat),
       },
       {
         label: 'New clip at playhead',
-        disabled: track.type === 'audio',
+        disabled: track.type === 'audio' || isBus,
         icon: <Plus size={13} />,
         onSelect: () =>
           void addMidiClip(
@@ -292,6 +295,7 @@ const TrackLane = memo(function TrackLane({ track, session, ppb, width, height, 
     const f = Array.from(e.dataTransfer.files).find((x) => /\.(wav|aiff?)$/i.test(x.name));
     if (!f) return;
     const beat = floorSnap(beatAt(e), bpb);
+    // Dropping on a bus imports to a new audio track instead.
     void upload(f, track.type === 'audio' ? track.id : undefined, beat);
   };
 
@@ -334,6 +338,11 @@ const TrackLane = memo(function TrackLane({ track, session, ppb, width, height, 
       onDragLeave={() => setDragOver(false)}
       onDrop={onDrop}
     >
+      {isBus && (
+        <div className="pointer-events-none sticky left-0 flex h-full w-fit items-center px-3 text-2xs text-faint">
+          Return bus: hear it in the mix, fed by sends from other tracks
+        </div>
+      )}
       {loopOn && (
         <div
           className="pointer-events-none absolute inset-y-0 border-x border-brand/15 bg-brand/[0.035]"

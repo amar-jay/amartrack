@@ -23,6 +23,15 @@ export interface PluginInfo {
   enabled: boolean;
   isInstrument: boolean;
   parameters: PluginParameter[];
+  /** Filter plugins: lowpass | highpass. */
+  mode?: 'lowpass' | 'highpass';
+  /** Convolution reverb impulse name. */
+  impulseResponse?: string;
+  /** Sends (type "send"): target bus track, level and fader position. */
+  busTrackId?: string | null;
+  bus?: number;
+  levelDb?: number;
+  preFader?: boolean;
 }
 
 export interface Clip {
@@ -44,14 +53,23 @@ export interface Clip {
   fadeOutBeats?: number;
   pitchSemitones?: number;
   speedRatio?: number;
+  /** Peaks of the region the clip plays (offsetSeconds..sourceEndSeconds). */
   peaks?: number[];
+  sourceDurationSeconds?: number;
+  sourceEndSeconds?: number;
+  reversed?: boolean;
+  reversedFrom?: string;
+  tuned?: boolean;
+  tunedFrom?: string;
+  tune?: { settings: Record<string, unknown>; corrections: { startBeat: number; endBeat: number; from: string; fromCents: number; to: string; shiftCents: number; listed: boolean }[] };
 }
 
 export interface Track {
   id: string;
   index: number;
   name: string;
-  type: 'midi' | 'audio' | 'drums';
+  /** bus: a return track fed by other tracks' sends; it holds no clips. */
+  type: 'midi' | 'audio' | 'drums' | 'bus';
   color: string;
   volumeDb: number;
   pan: number;
@@ -61,6 +79,10 @@ export interface Track {
   instrumentPreset: string;
   plugins: PluginInfo[];
   clips: Clip[];
+  /** Aux bus number for bus tracks, else null. */
+  bus?: number | null;
+  /** Automation lanes that have points. */
+  automation?: { target: string; name: string; unit: string; min: number; max: number; points: { beat: number; value: number; curve?: number }[] }[];
 }
 
 export interface Marker {

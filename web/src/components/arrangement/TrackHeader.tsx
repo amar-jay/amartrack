@@ -1,5 +1,5 @@
 import { memo, useRef, useState } from 'react';
-import { AudioLines, Clipboard, Drum, Palette, Pencil, Piano, Plus, SlidersHorizontal, Trash2 } from 'lucide-react';
+import { AudioLines, Clipboard, Drum, Palette, Pencil, Piano, Plus, SlidersHorizontal, Split, Trash2 } from 'lucide-react';
 import { useStudioStore } from '../../store/studioStore';
 import { useSettings } from '../../store/settingsStore';
 import { INSTRUMENT_PRESETS, presetInfo, Track } from '../../types';
@@ -13,6 +13,7 @@ import { Popover } from '../kit/Overlay';
 export function TrackIcon({ type, size = 13 }: { type: Track['type']; size?: number }) {
   if (type === 'drums') return <Drum size={size} />;
   if (type === 'audio') return <AudioLines size={size} />;
+  if (type === 'bus') return <Split size={size} className="rotate-180" />;
   return <Piano size={size} />;
 }
 
@@ -37,6 +38,11 @@ export const TrackHeader = memo(function TrackHeader({ track, height, change }: 
   const [colorOpen, setColorOpen] = useState(false);
   const colorAnchor = useRef<HTMLButtonElement>(null);
   const preset = presetInfo(track.instrumentPreset);
+  const tracks = useStudioStore((s) => s.session?.tracks);
+  const sends = track.plugins.filter((p) => p.type === 'send');
+  const fxCount = track.plugins.filter((p) => !p.isInstrument && p.type !== 'send').length;
+  const nameOf = (id?: string | null) => tracks?.find((t) => t.id === id)?.name ?? 'bus';
+  const feeders = track.type === 'bus' ? (tracks ?? []).filter((t) => t.plugins.some((p) => p.type === 'send' && p.busTrackId === track.id)) : [];
   const compact = density === 'compact';
 
   const commitName = () => {
@@ -158,10 +164,23 @@ export const TrackHeader = memo(function TrackHeader({ track, height, change }: 
           </div>
         </div>
         {!compact && (
-          <div className="truncate pl-[19px] text-2xs text-faint" title={preset?.label ?? track.instrumentPreset}>
-            {preset ? `${preset.label} · ${preset.engine}` : track.instrumentPreset}
-            {track.plugins.filter((p) => !p.isInstrument).length > 0 &&
-              ` · ${track.plugins.filter((p) => !p.isInstrument).length} fx`}
+          <div
+            className="truncate pl-[19px] text-2xs text-faint"
+            title={
+              track.type === 'bus'
+                ? `Bus: returns ${feeders.map((t) => t.name).join(', ') || 'nothing yet'}`
+                : sends.length
+                  ? sends.map((p) => `Send → ${nameOf(p.busTrackId)} ${formatDb(p.levelDb ?? 0)} dB${p.preFader ? ' (pre-fader)' : ''}`).join('\n')
+                  : preset?.label ?? track.instrumentPreset
+            }
+          >
+            {track.type === 'bus'
+              ? `Bus · ${feeders.length ? `from ${feeders.map((t) => t.name).join(', ')}` : 'no sends yet'}`
+              : preset
+                ? `${preset.label} · ${preset.engine}`
+                : track.instrumentPreset}
+            {fxCount > 0 && ` · ${fxCount} fx`}
+            {sends.map((p) => ` · → ${nameOf(p.busTrackId)}`).join('')}
           </div>
         )}
         <div className="flex items-center gap-2 pl-[19px]">
@@ -222,7 +241,7 @@ export function AddTrackButton() {
   const addTrack = useStudioStore((s) => s.addTrack);
   const [open, setOpen] = useState(false);
   const anchor = useRef<HTMLButtonElement>(null);
-  const groups: Array<{ title: string; type: 'midi' | 'drums' | 'audio' }> = [
+  const groups: Array<{ title: string; type: 'midi' | 'drums' | 'audio' | 'bus' }> = [
     { title: 'Instruments', type: 'midi' },
     { title: 'Drum kits', type: 'drums' },
     { title: 'Audio', type: 'audio' },
@@ -255,6 +274,23 @@ export function AddTrackButton() {
               ))}
             </div>
           ))}
+          <div className="border-t border-line pb-1">
+            <div className="label flex items-center gap-1.5 px-2 pb-1 pt-2">
+              <TrackIcon type="bus" size={11} />
+              Bus
+            </div>
+            <button
+              className="flex h-7 w-full items-center justify-between rounded-md px-2 text-left text-sm text-fg/90 hover:bg-fg/[0.07]"
+              title="A return track for shared reverb or delay; other tracks feed it with sends"
+              onClick={() => {
+                setOpen(false);
+                void addTrack('Bus', 'bus', 'none');
+              }}
+            >
+              <span>Return bus</span>
+              <span className="text-2xs text-faint">sends</span>
+            </button>
+          </div>
         </div>
       </Popover>
     </>

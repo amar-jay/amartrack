@@ -13,12 +13,13 @@ export function ReviewBar() {
   const setMode = useStudioStore((s) => s.setAuditionMode);
   const loop = useStudioStore((s) => s.loopTransaction);
   const accept = useStudioStore((s) => s.acceptTransaction);
-  const revert = useStudioStore((s) => s.revertTransaction);
+  const revert = useStudioStore((s) => s.requestRevert);
   const focus = useStudioStore((s) => s.focusReview);
   if (!tx || !session) return null;
   const pending = tx.status === 'pending_review';
   const range = touchedRange(tx, session);
-  const canRevert = tx.revisionAfter === session.revision && tx.status !== 'reverted';
+  const canRevert = tx.status !== 'reverted';
+  const isLatest = tx.revisionAfter === session.revision;
 
   const ab = (m: 'before' | 'after', label: string, has: boolean) => (
     <button
@@ -66,7 +67,7 @@ export function ReviewBar() {
               size="sm"
               icon={<RotateCcw size={13} />}
               disabled={!canRevert}
-              title={canRevert ? 'Revert this change' : 'Newer edits exist — use Undo to step back'}
+              title={!canRevert ? 'Already reverted' : isLatest ? 'Restore the session to before this change' : 'Undo just this change and keep later edits (shows a preview first)'}
               onClick={() => void revert(tx.id)}
             >
               Revert

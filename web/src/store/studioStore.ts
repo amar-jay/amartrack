@@ -112,6 +112,7 @@ interface StudioStore {
   toasts: Toast[];
   contextMenu: { x: number; y: number; items: MenuItem[] } | null;
   prompt: PromptDialog | null;
+  revertDialog: RevertDialog | null;
   newSessionOpen: boolean;
 
   // Lifecycle
@@ -161,6 +162,9 @@ interface StudioStore {
   loopTransaction: (txId: string) => Promise<void>;
   acceptTransaction: (txId: string) => Promise<void>;
   revertTransaction: (txId: string) => Promise<void>;
+  /** Revert with a preview: latest change reverts directly, older ones show the engine's dry-run plan first. */
+  requestRevert: (txId: string) => Promise<void>;
+  closeRevertDialog: () => void;
 
   // Session
   setTempo: (bpm: number) => Promise<void>;
@@ -178,7 +182,7 @@ interface StudioStore {
   redo: () => Promise<void>;
 
   // Tracks
-  addTrack: (name: string, type: 'midi' | 'drums' | 'audio', preset: string) => Promise<void>;
+  addTrack: (name: string, type: 'midi' | 'drums' | 'audio' | 'bus', preset: string) => Promise<void>;
   updateTrack: (trackId: string, patch: Partial<Track> & Record<string, unknown>) => Promise<void>;
   deleteTrack: (trackId: string) => Promise<void>;
 
@@ -207,6 +211,38 @@ interface StudioStore {
   // Markers
   addMarker: (name: string, beat: number) => Promise<void>;
   deleteMarker: (markerId: string) => Promise<void>;
+}
+
+export interface RevertEntity {
+  kind?: string;
+  name?: string;
+  pitch?: number;
+  startBeat?: number;
+  [key: string]: unknown;
+}
+export interface RevertPlanItem {
+  id: string;
+  action: 'delete' | 'recreate' | 'restore';
+  entity?: RevertEntity | null;
+  from?: RevertEntity | null;
+  to?: RevertEntity | unknown;
+}
+export interface RevertConflict {
+  id: string;
+  kind: string;
+  reason: string;
+  before?: unknown;
+  after?: unknown;
+  current?: unknown;
+  changedBy: { id: string; title: string; actor: string }[];
+}
+export interface RevertDialog {
+  txId: string;
+  title: string;
+  phase: 'loading' | 'plan' | 'conflict' | 'error';
+  plan?: RevertPlanItem[];
+  conflicts?: RevertConflict[];
+  error?: string;
 }
 
 class ApiError extends Error {
@@ -555,6 +591,7 @@ export const useStudioStore = create<StudioStore>((set, get) => {
     toasts: [],
     contextMenu: null,
     prompt: null,
+    revertDialog: null,
     newSessionOpen: false,
 
     // ---------------------------------------------------------------- lifecycle
@@ -826,6 +863,39 @@ export const useStudioStore = create<StudioStore>((set, get) => {
         get().toast('Could not keep change', 'error', { detail: (err as Error).message });
       }
     },
+    requestRevert: async (txId) => {
+      const s = get();
+      const tx = s.history.find((h) => h.id === txId);
+      if (!tx || tx.status === 'reverted') return;
+      if (s.session && tx.revisionAfter === s.session.revision) {
+        await get().revertTransaction(txId);
+        return;
+      }
+      set({ revertDialog: { txId, title: tx.title, phase: 'loading' } });
+      try {
+        const res = await api<{ plan: RevertPlanItem[] }>(`/api/engine/transactions/${enc(txId)}/revert?dryRun=true`, {
+          method: 'POST',
+          body: '{}',
+        });
+        if (get().revertDialog?.txId === txId) set({ revertDialog: { txId, title: tx.title, phase: 'plan', plan: res.plan ?? [] } });
+      } catch (err) {
+        if (get().revertDialog?.txId !== txId) return;
+        if (err instanceof ApiError && err.code === 'revert_conflict') {
+          set({
+            revertDialog: {
+              txId,
+              title: tx.title,
+              phase: 'conflict',
+              conflicts: (err.body?.conflicts as RevertConflict[]) ?? [],
+              plan: (err.body?.plan as RevertPlanItem[]) ?? [],
+            },
+          });
+        } else {
+          set({ revertDialog: { txId, title: tx.title, phase: 'error', error: (err as Error).message } });
+        }
+      }
+    },
+    closeRevertDialog: () => set({ revertDialog: null }),
     revertTransaction: async (txId) => {
       localPending++;
       try {
@@ -837,9 +907,28 @@ export const useStudioStore = create<StudioStore>((set, get) => {
         const nextPending = res.history.find((h) => h.status === 'pending_review' && h.id !== txId);
         applySession(res.session, { reviewTxId: nextPending?.id ?? null, auditionMode: 'live' });
         onHistory(res.history);
-        get().toast('Reverted', 'info', { detail: 'Undo restores it if you change your mind.' });
+        const latest = get().session;
+        const selective = res.history.some((h) => h.title.startsWith('Revert: ') && h.revisionAfter === latest?.revision);
+        get().toast('Reverted', 'info', {
+          detail: selective
+            ? 'Only this change was undone; later edits were kept. The revert has its own review card.'
+            : 'Undo restores it if you change your mind.',
+        });
       } catch (err) {
-        get().toast('Could not revert', 'error', { detail: (err as Error).message });
+        if (err instanceof ApiError && err.code === 'revert_conflict') {
+          const tx = get().history.find((h) => h.id === txId);
+          set({
+            revertDialog: {
+              txId,
+              title: tx?.title ?? txId,
+              phase: 'conflict',
+              conflicts: (err.body?.conflicts as RevertConflict[]) ?? [],
+              plan: (err.body?.plan as RevertPlanItem[]) ?? [],
+            },
+          });
+        } else {
+          get().toast('Could not revert', 'error', { detail: (err as Error).message });
+        }
       } finally {
         setTimeout(() => {
           localPending = Math.max(0, localPending - 1);
