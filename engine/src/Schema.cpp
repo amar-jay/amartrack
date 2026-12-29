@@ -177,7 +177,12 @@ json schemasJson() {
             {"after", "{startSeconds, endSeconds} of the range in the after version"},
             {"passageAvailable", "Both passage WAVs rendered"},
             {"reason", "Why the scope is song or none"}}},
-        {"audio", "GET /api/audio/transactions/{id}/{before|after}?scope=song|passage; song is the default and starts at beat 0"}
+        {"audio", "GET /api/audio/transactions/{id}/{before|after}?scope=song|passage; song is the default and starts at beat 0"},
+        {"revert", {
+            {"ok", "true: {revertedId, plan, transaction (the new \"Revert: …\" transaction with diff and audition), session, history}"},
+            {"plan", "[{id, action: delete | recreate | restore, entity | from/to}] for tracks, clips, notes, plugins, session, markers"},
+            {"revert_conflict", "409 {conflicts: [{id, kind, reason, before, after, current, changedBy: [{id, title, actor}]}], plan}; nothing changed"},
+            {"dryRun", "?dryRun=true or X-Amartrack-Dry-Run: the same response with dryRun: true, session unchanged"}}}
     };
     out["meta"] = {{"actor", "agent | musician"}, {"transactionToken", "Sent automatically by the SDK inside a transaction"},
                    {"expectedRevision", "Reject unless the session is at this revision"},

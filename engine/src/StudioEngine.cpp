@@ -1082,39 +1082,6 @@ json StudioEngine::acceptTransaction(const std::string& txId) {
     return {{"ok", true}, {"history", diffEngine_.historyJson()}};
 }
 
-json StudioEngine::revertTransaction(const std::string& txId) {
-    if (diffEngine_.hasActiveTransaction()) {
-        return {{"ok", false}, {"error", "Cannot revert while a transaction is active"}};
-    }
-    const auto* tx = diffEngine_.findTransaction(txId);
-    if (!tx) {
-        return {{"ok", false}, {"error", "Transaction not found"}};
-    }
-    if (tx->status == "reverted" || tx->revisionAfter != revision_) {
-        return {{"ok", false}, {"error", "Cannot restore this snapshot: session has subsequent edits or transaction was already reverted"}};
-    }
-    std::string beforeXml = tx->beforeEditXml;
-    json beforeMeta = tx->beforeMeta;
-
-    // Save current state on undo stack so reverting itself can be undone
-    pushUndoPoint(exportEditXml(), meta_.toJson(), revision_);
-
-    if (!restoreFromSnapshot(beforeXml, beforeMeta)) {
-        return {{"ok", false}, {"error", "Failed to restore snapshot"}};
-    }
-
-    diffEngine_.markReverted(txId);
-    ++revision_;
-    ++audioRevision_;
-    notifyChange();
-    return {
-        {"ok", true},
-        {"revertedId", txId},
-        {"session", getSessionState()},
-        {"history", diffEngine_.historyJson()}
-    };
-}
-
 json StudioEngine::undo() {
     if (undoStack_.empty()) {
         return {{"ok", false}, {"error", "Nothing to undo"}, {"session", getSessionState()}};

@@ -182,7 +182,27 @@ npm run --silent cli -- render ./b-passage.wav --transaction TX --version after 
 npm run --silent cli -- render ./b-song.wav --transaction TX --version after                      # full song from beat 0 (default)
 ```
 
-Passage WAVs start at `startBeat` (`before.startSeconds`/`after.startSeconds` in each version's own time). Full-song WAVs start at beat 0 and run to `songEndBeat` in both versions, so they align; they're rendered on first request and then cached. `hasBeforeAudio`/`hasAfterAudio` mean the version can be fetched. Choose `accept` to keep a change or `revert` to restore its before state. Revert requires the transaction’s after revision to still be current. The browser can review the same history. Render destinations are local to the CLI. Save and load paths are absolute paths on the engine host. `save` with no path uses the engine’s sessions directory. Loading replaces the open session and clears its in-memory review and undo history; it is refused when the open session is unsaved (see above).
+Passage WAVs start at `startBeat` (`before.startSeconds`/`after.startSeconds` in each version's own time). Full-song WAVs start at beat 0 and run to `songEndBeat` in both versions, so they align; they're rendered on first request and then cached. `hasBeforeAudio`/`hasAfterAudio` mean the version can be fetched. Choose `accept` to keep a change or `revert` to undo it.
+
+### Selective revert
+
+`revert TX` undoes only that transaction's changes and keeps everything done since, so it works on any transaction in `history`, not just the latest. For each track, clip, note, plugin, marker and session setting the transaction touched, the engine compares three states: before the transaction, after it, and now. If the entity is still exactly as the transaction left it, it is restored, deleted (if the transaction added it) or recreated with its original ID (if the transaction removed it). The result commits as a new transaction titled `Revert: <title>`, with its own diff and passage A/B; the original is marked `reverted`.
+
+The revert is refused (`revert_conflict`, HTTP 409) and nothing changes when any of these hold:
+
+- something the transaction changed was edited, deleted or recreated afterwards (a different note in the same clip doesn't count);
+- something was added later inside an item the transaction created (e.g. notes in its clip);
+- a recreated or restored clip or note would overlap a clip, or a same-pitch note, added later on the same track/clip;
+- the transaction changed tempo or meter and later edits exist.
+
+Each conflict lists `id`, `kind`, `reason`, the `before`/`after`/`current` values, and `changedBy` (the later transactions that touched it). Preview first with `--dry-run`, which returns the same verdict, the `plan` (`delete`/`recreate`/`restore` per entity) and, when applicable, the would-be `transaction` with its `audition`, without changing the session:
+
+```sh
+npm run --silent cli -- revert TRANSACTION_ID --dry-run
+npm run --silent cli -- revert TRANSACTION_ID
+```
+
+To resolve a conflict, revert the later transaction first, or make a fresh edit that restores what you want. The browser can review the same history. Render destinations are local to the CLI. Save and load paths are absolute paths on the engine host. `save` with no path uses the engine’s sessions directory. Loading replaces the open session and clears its in-memory review and undo history; it is refused when the open session is unsaved (see above).
 
 ## Cues from the musician
 

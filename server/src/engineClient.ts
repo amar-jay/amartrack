@@ -38,8 +38,10 @@ export class EngineClient {
     return headers;
   }
 
+  /** Everything the engine reported besides ok/error/code (e.g. status, conflicts, plan) goes in details. */
   protected static failure(data: any, fallback: string, status: number) {
-    return new EngineError(data?.error || fallback, data?.code, status, data?.status);
+    const { ok: _ok, error: _error, code: _code, ...details } = (data && typeof data === 'object') ? data : {} as Record<string, unknown>;
+    return new EngineError(data?.error || fallback, data?.code, status, Object.keys(details).length ? details : undefined);
   }
 
   private async request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -139,6 +141,7 @@ export class EngineClient {
     );
   }
 
+  /** Selective revert. With dryRun set on the client, returns the plan without changing anything. */
   revertTransaction(txId: string) {
     return this.request<{ ok: boolean; session: SessionState; history: TransactionRecord[] }>(
       `/api/transactions/${encodeURIComponent(txId)}/revert`,

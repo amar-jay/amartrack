@@ -296,6 +296,74 @@ int runAmartrackEngineTests() {
                   << audition["startBeat"] << "-" << audition["endBeat"] << ")" << std::endl;
     }
 
+    // 13. Selective revert: keep later work, refuse on conflict, dry-run preview, recreate deletions.
+    {
+        auto st = studio.getSessionState();
+        std::string clipId, otherTrack, audioClip;
+        for (const auto& t : st["tracks"]) for (const auto& cl : t["clips"]) {
+            if (cl["type"] == "midi" && cl.value("notes", nlohmann::json::array()).size() >= 2 && clipId.empty()) clipId = cl["id"];
+        }
+        for (const auto& t : st["tracks"]) {
+            bool hasClip = false;
+            for (const auto& cl : t["clips"]) if (cl["id"] == clipId) hasClip = true;
+            if (!hasClip && otherTrack.empty()) otherTrack = t["id"];
+        }
+        EXPECT(!clipId.empty() && !otherTrack.empty(), "Fixtures for selective revert");
+
+        // a) Revert an older transaction while keeping later, unrelated edits.
+        studio.beginTransaction("agent", "Add accent", "");
+        auto added = studio.addNotes(clipId, {{{"pitch", 90}, {"startBeat", 3.5}, {"lengthBeats", 0.25}, {"velocity", 100}}}, "agent");
+        std::string t1 = studio.commitTransaction()["transaction"]["id"];
+        studio.addMarker("Later marker", 12.0, "#ffffff", "musician");
+        studio.updateTrack(otherTrack, {{"volumeDb", -7.0}}, "musician");
+        auto r1 = studio.revertTransaction(t1, "musician");
+        EXPECT(r1["ok"].get<bool>(), "Older transaction reverts cleanly: " + r1.dump().substr(0, 300));
+        auto s1 = studio.getSessionState();
+        bool pitch90 = false, marker = false; double vol = 0;
+        for (const auto& t : s1["tracks"]) {
+            if (t["id"] == otherTrack) vol = t["volumeDb"];
+            for (const auto& cl : t["clips"]) for (const auto& n : cl.value("notes", nlohmann::json::array())) if (n["pitch"] == 90) pitch90 = true;
+        }
+        for (const auto& m : s1["markers"]) if (m["name"] == "Later marker") marker = true;
+        EXPECT(!pitch90 && marker && std::fabs(vol + 7.0) < 0.2, "Reverted note is gone; later marker and volume are kept");
+        EXPECT(r1["transaction"]["title"].get<std::string>().rfind("Revert: ", 0) == 0, "Revert is its own transaction");
+        std::cout << "    ok: revert keeps later work" << std::endl;
+
+        // b) Conflict: the musician later edited the same note.
+        std::string noteId;
+        for (const auto& t : s1["tracks"]) for (const auto& cl : t["clips"]) if (cl["id"] == clipId) noteId = cl["notes"][0]["id"];
+        studio.beginTransaction("agent", "Soften", "");
+        studio.updateNote(clipId, noteId, {{"velocity", 40}}, "agent");
+        std::string t2 = studio.commitTransaction()["transaction"]["id"];
+        studio.updateNote(clipId, noteId, {{"pitch", 65}}, "musician");
+        auto beforeConflict = studio.getSessionState();
+        auto r2 = studio.revertTransaction(t2, "musician");
+        EXPECT(!r2["ok"].get<bool>() && r2["code"] == "revert_conflict", "Conflicting revert is refused");
+        bool namesNote = false;
+        for (const auto& c : r2["conflicts"]) if (c["id"] == noteId && !c["changedBy"].empty()) namesNote = true;
+        EXPECT(namesNote, "Conflict names the note and the later change: " + r2["conflicts"].dump().substr(0, 300));
+        EXPECT(studio.getSessionState() == beforeConflict, "Refused revert changes nothing");
+        std::cout << "    ok: conflict refused" << std::endl;
+
+        // c) Dry-run preview, then recreate a deleted clip with its original ID.
+        studio.beginTransaction("agent", "Remove clip", "");
+        studio.deleteClip(clipId, "agent");
+        std::string t3 = studio.commitTransaction()["transaction"]["id"];
+        studio.addMarker("After delete", 20.0, "#ffffff", "musician");
+        auto beforePreview = studio.getSessionState();
+        auto preview = studio.dryRun([&] { return studio.revertTransaction(t3, "musician"); });
+        bool recreates = false;
+        for (const auto& p : preview["plan"]) if (p["id"] == clipId && p["action"] == "recreate") recreates = true;
+        EXPECT(preview["ok"].get<bool>() && preview["dryRun"].get<bool>() && recreates, "Dry run previews the recreation");
+        EXPECT(studio.getSessionState() == beforePreview, "Preview leaves the session unchanged");
+        auto r3 = studio.revertTransaction(t3, "musician");
+        bool back = false;
+        auto s3 = studio.getSessionState();
+        for (const auto& t : s3["tracks"]) for (const auto& cl : t["clips"]) if (cl["id"] == clipId) back = cl.value("notes", nlohmann::json::array()).size() >= 2;
+        EXPECT(r3["ok"].get<bool>() && back, "Deleted clip is recreated with its ID and notes");
+        std::cout << "  PASS: Selective revert (keep later work, conflicts, preview, recreate)" << std::endl;
+    }
+
     tmpDir.deleteRecursively();
     std::cout << "ALL AMARTRACK TRACKTION ENGINE TESTS PASSED!" << std::endl;
     return 0;

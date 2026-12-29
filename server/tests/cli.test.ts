@@ -314,3 +314,22 @@ test('automation, compact, collect and passage audio reach the right engine rout
     { method: 'GET', url: '/api/audio/transactions/tx1/after?scope=passage', compact: undefined, body: undefined },
   ]);
 });
+
+test('revert --dry-run previews, and a conflict reports its conflict list', async t => {
+  const seen: (string | undefined)[] = [];
+  const url = await mockEngine(t, (request, response) => {
+    seen.push(request.headers['x-amartrack-dry-run'] as string | undefined);
+    if (request.url === '/api/transactions/tx1/revert') {
+      return sendJson(response, { ok: true, dryRun: true, plan: [{ id: 'clp_1', action: 'recreate' }] });
+    }
+    response.statusCode = 409;
+    sendJson(response, { ok: false, code: 'revert_conflict', error: 'Cannot revert tx2', conflicts: [{ id: 'nt_4', reason: 'changed after this transaction' }] });
+  });
+  const preview = await cli(url, 'revert', 'tx1', '--dry-run');
+  assert.equal(preview.code, 0, preview.stderr);
+  assert.deepEqual(JSON.parse(preview.stdout).plan, [{ id: 'clp_1', action: 'recreate' }]);
+  const refused = await cli(url, 'revert', 'tx2');
+  assert.equal(refused.code, 1);
+  assert.deepEqual(JSON.parse(refused.stderr), { ok: false, error: 'Cannot revert tx2', code: 'revert_conflict', conflicts: [{ id: 'nt_4', reason: 'changed after this transaction' }] });
+  assert.deepEqual(seen, ['true', undefined]);
+});

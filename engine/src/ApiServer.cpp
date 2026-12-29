@@ -81,7 +81,7 @@ json ApiServer::parseBody(const httplib::Request& req) {
 void ApiServer::sendResult(httplib::Response& res, const json& body) {
     int status = 200;
     auto code = body.is_object() ? body.value("code", std::string()) : std::string();
-    if (code == "transaction_locked" || code == "revision_conflict" || code == "unsaved_changes"
+    if (code == "transaction_locked" || code == "revision_conflict" || code == "unsaved_changes" || code == "revert_conflict"
         || code == "transaction_active") status = 409;
     else if (code == "render_failed" || code == "backup_failed") status = 500;
     else if (code == "invalid_json" || code == "invalid_argument") status = 400;
@@ -402,7 +402,11 @@ void ApiServer::registerRoutes() {
     });
     server_->Post(R"(/api/transactions/([^/]+)/revert)", [this](const httplib::Request& req, httplib::Response& res) {
         std::string txId = req.matches[1];
-        sendResult(res, guardedWrite(writeGuard(req, parseBody(req)), [this, txId] { return engine_.revertTransaction(txId); }));
+        auto b = parseBody(req);
+        validateRequest("revertTransaction", b);
+        sendResult(res, guardedWrite(writeGuard(req, b), [this, txId, b] {
+            return engine_.revertTransaction(txId, b.value("actor", "musician"));
+        }));
     });
 
     // Tracks

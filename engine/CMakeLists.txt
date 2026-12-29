@@ -4,6 +4,7 @@ set(ENGINE_SOURCES
     src/DiffEngine.cpp
     src/Schema.cpp
     src/StudioEngine.cpp
+    src/SelectiveRevert.cpp
     src/ApiServer.cpp
 )
 

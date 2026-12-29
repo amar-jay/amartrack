@@ -169,7 +169,10 @@ public:
     json commitTransaction();
     json abortTransaction();
     json acceptTransaction(const std::string& txId);
-    json revertTransaction(const std::string& txId);
+    // Selective revert (SelectiveRevert.cpp): undoes only this transaction's changes,
+    // keeping later work. Refuses with code revert_conflict (and a conflict list) if
+    // anything it changed was edited afterwards. Commits as a new "Revert:" transaction.
+    json revertTransaction(const std::string& txId, const std::string& actor = "musician");
 
     // Undo / Redo
     json undo();

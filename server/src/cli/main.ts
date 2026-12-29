@@ -38,7 +38,8 @@ Commands
                                        Resolve a cue, with a note and the transaction that answers it
   history                              List pending and reviewed transactions
   accept TRANSACTION_ID                Accept a transaction
-  revert TRANSACTION_ID                Revert the current transaction revision
+  revert TRANSACTION_ID [--dry-run]    Undo one transaction's changes, keeping later work; refused with
+                                       revert_conflict if those changes were edited since. --dry-run previews
   saved                                List saved sessions on the engine
   save [ENGINE_FILE_PATH]              Save the current session
   load ENGINE_FILE_PATH [--force]      Load a saved session (refused if the open one is unsaved)
@@ -207,7 +208,7 @@ async function execute(argv: string[]) {
     case 'automation': check(1); result = await studio.getAutomation(args[0]); break;
     case 'collect': check(0, 1, ['zip']); result = await studio.collectProject({ ...(args[0] ? { directory: args[0] } : {}), zip: !!values.zip }); break;
     case 'accept': check(1); result = await studio.acceptTransaction(args[0]); break;
-    case 'revert': check(1); result = await studio.revertTransaction(args[0]); break;
+    case 'revert': check(1, 1, ['dry-run']); studio.dryRun = !!values['dry-run']; result = await studio.revertTransaction(args[0]); break;
     case 'saved': check(0); result = await studio.listSavedSessions(); break;
     case 'save': check(0, 1); result = await studio.saveSession(args[0]); break;
     case 'load': check(1, 1, ['force']); result = await studio.loadSession(args[0], { force: values.force }); break;
@@ -236,7 +237,7 @@ try {
   await execute(process.argv.slice(2));
 } catch (error) {
   const message = error instanceof Error ? error.message : String(error);
-  const { code, details } = (error ?? {}) as { code?: string; details?: unknown };
-  process.stderr.write(`${JSON.stringify({ ok: false, error: message, ...(code ? { code } : {}), ...(details ? { status: details } : {}) })}\n`);
+  const { code, details } = (error ?? {}) as { code?: string; details?: Record<string, unknown> };
+  process.stderr.write(`${JSON.stringify({ ok: false, error: message, ...(code ? { code } : {}), ...(details ?? {}) })}\n`);
   process.exitCode = 1;
 }
