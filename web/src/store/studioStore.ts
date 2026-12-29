@@ -250,13 +250,6 @@ function txAudio(tx: TransactionRecord | undefined | null, mode: 'before' | 'aft
   return { url: `/api/engine/audio/transactions/${enc(tx.id)}/${mode}`, key: `tx:${tx.id}:${mode}` };
 }
 
-function prefetchTx(tx: TransactionRecord | undefined | null) {
-  for (const mode of ['before', 'after'] as const) {
-    const a = txAudio(tx, mode);
-    if (a) audioPlayer.prefetch(a.url, a.key);
-  }
-}
-
 // Module-level coordination state
 let sse: EventSource | null = null;
 let localPending = 0;
@@ -449,7 +442,6 @@ export const useStudioStore = create<StudioStore>((set, get) => {
       knownTx.set(tx.id, tx.status);
     }
     set({ history });
-    for (const tx of history) if (tx.status === 'pending_review') prefetchTx(tx);
 
     const s = get();
     const newest = history[0];
@@ -754,7 +746,6 @@ export const useStudioStore = create<StudioStore>((set, get) => {
     // ---------------------------------------------------------------- review
     focusReview: (txId) => {
       const tx = txId ? get().history.find((h) => h.id === txId) : null;
-      prefetchTx(tx);
       const focus = tx ? primaryClip(tx) : null;
       set({
         reviewTxId: txId,
@@ -774,7 +765,6 @@ export const useStudioStore = create<StudioStore>((set, get) => {
         });
         return;
       }
-      prefetchTx(tx);
       set({ auditionMode: mode, reviewTxId: target });
       await hotSwap();
     },
